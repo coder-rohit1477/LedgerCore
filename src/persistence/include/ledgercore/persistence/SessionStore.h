@@ -66,11 +66,18 @@ struct LoadedSession {
 // are never written -- see the class-level rationale in this header and in
 // SessionStore.cpp.
 //
-// The write is atomic with respect to the file at path: a temporary file
-// in the same directory is written, flushed, and closed, then renamed over
-// path only once complete. A write failure removes the temporary file
-// (best effort) and leaves any pre-existing file at path untouched, then
-// throws PersistenceException.
+// The write is atomic and durable: a temporary file <path>.tmp in the
+// same directory is written, flushed to stable storage (fsync, or
+// F_FULLFSYNC on Apple platforms, or FlushFileBuffers on Windows), closed,
+// and only then renamed over path, after which the directory is synced
+// (MOVEFILE_WRITE_THROUGH on Windows) so the rename survives a power loss
+// too. At every instant, path holds either the complete previous snapshot
+// or the complete new one. A failure before the rename removes the
+// temporary file (best effort), leaves any pre-existing file at path
+// untouched, and throws PersistenceException. If the rename succeeds but
+// the directory cannot be synced, PersistenceException is thrown with path
+// already holding the new snapshot. Concurrent saves to the same path
+// are not supported: they share one temporary file name.
 //
 // Throws PersistenceException if a posted entry's date is outside the
 // supported range above (any pre-existing file at path is left

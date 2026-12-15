@@ -5,6 +5,7 @@
 #include <chrono>
 #include <fstream>
 #include <memory>
+#include <ostream>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -27,6 +28,7 @@
 #include "ledgercore/posting/PostingEngine.h"
 #include "ledgercore/posting/PostingExceptions.h"
 
+#include "DurableFile.h"
 #include "SnapshotStream.h"
 #include "TimestampConversion.h"
 
@@ -609,37 +611,36 @@ void save(const domain::ChartOfAccounts& chart, const ledger::Ledger& ledger,
     std::filesystem::path tempPath = path;
     tempPath += ".tmp";
 
-    {
-        std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            throw PersistenceException("cannot open temporary file for writing: " + tempPath.u8string());
-        }
-
-        try {
-            detail::writeSnapshot(out, chart, ledger, computedAccounts);
-        } catch (...) {
-            out.close();
-            std::error_code removeError;
-            std::filesystem::remove(tempPath, removeError);
-            throw;
-        }
-
-        out.flush();
-        if (!out) {
-            out.close();
-            std::error_code removeError;
-            std::filesystem::remove(tempPath, removeError);
-            throw PersistenceException("failed writing snapshot to temporary file: " + tempPath.u8string());
-        }
-        out.close();
-    }
-
-    std::error_code renameError;
-    std::filesystem::rename(tempPath, path, renameError);
-    if (renameError) {
+    const auto removeTemp = [&tempPath]() noexcept {
         std::error_code removeError;
         std::filesystem::remove(tempPath, removeError);
-        throw PersistenceException("failed to finalize snapshot at " + path.u8string() + ": " + renameError.message());
+    };
+
+    {
+        // Throws without creating anything if tempPath cannot be opened, so
+        // whatever already occupies tempPath is never removed.
+        detail::DurableFileWriter file(tempPath);
+        try {
+            std::ostream out(&file);
+            detail::writeSnapshot(out, chart, ledger, computedAccounts);
+            out.flush();
+            if (!out) {
+                throw PersistenceException("failed writing snapshot to temporary file: " + tempPath.u8string()
+                                           + ": " + file.errorMessage());
+            }
+            file.commit();
+        } catch (...) {
+            file.abandon();  // close first: Windows cannot remove an open file
+            removeTemp();
+            throw;
+        }
+    }
+
+    try {
+        detail::replaceFileDurably(tempPath, path);
+    } catch (...) {
+        removeTemp();  // a no-op once the rename itself has succeeded
+        throw;
     }
 }
 
