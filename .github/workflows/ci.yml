@@ -3,8 +3,9 @@
 #
 #   build-test   GCC, Release: configure, build, full CTest suite; reports
 #                compiler warnings; checks via strace that saves sync the
-#                file, rename, then sync the directory; checks the source
-#                tree stays clean.
+#                file, rename, then sync the directory, and that every
+#                write-ahead log append is synced before the next; checks
+#                the source tree stays clean.
 #   sanitizers   GCC, Debug, LEDGERCORE_SANITIZE=ON (ASan + UBSan, via
 #                cmake/Sanitizers.cmake): configure, build, full CTest suite.
 #                GCC's sanitizer runtimes (libasan, libubsan) are hard
@@ -92,6 +93,28 @@ jobs:
             exit 1
           fi
           cmp demo.snapshot demo-reloaded.snapshot
+
+      # Same idea for the write-ahead log, where no unit test can tell: an
+      # append that skipped its fsync passes every test (a killed process
+      # does not lose the page cache; only a power loss would). Run a test
+      # that makes five appends and require each to be a write to the log
+      # followed by an fsync of the log, before the next write.
+      - name: Verify write-ahead log append order (strace)
+        run: |
+          strace -f -y -o build/wal-strace.log -e trace=pwrite64,fsync,fdatasync \
+            build/release/tests/persistence/ledgercore_persistence_tests \
+            --gtest_filter=WriteAheadLogTest.AppendedRecordsSurviveReopening > /dev/null
+          order=$(awk '
+            / = [0-9]+$/ && /pwrite64\(/ && /\/session\.wal>,/ && !/ = 0$/ { printf "write "; next }
+            / = 0$/ && /fsync\(/ && /\/session\.wal>\)/                     { printf "sync "; next }
+          ' build/wal-strace.log)
+          expected="write sync write sync write sync write sync write sync "
+          echo "Observed: ${order}"
+          if [ "$order" != "$expected" ]; then
+            echo "::error::A write-ahead log append was not synced before the next one. Expected: ${expected}"
+            cat build/wal-strace.log
+            exit 1
+          fi
 
       - name: Check source tree is clean
         run: |

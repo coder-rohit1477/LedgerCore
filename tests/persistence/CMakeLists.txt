@@ -9,6 +9,7 @@ add_executable(ledgercore_persistence_tests
     SessionStoreTest.cpp
     TimestampConversionTest.cpp
     WalFormatTest.cpp
+    WriteAheadLogTest.cpp
 )
 
 # TimestampConversionTest, DurableFileTest, and WalFormatTest exercise persistence-internal
