@@ -196,7 +196,7 @@ TEST(ParserTest, UnspacedMinusBetweenAccountReferencesIsASyntaxError) {
 }
 
 // ---------------------------------------------------------------------
-// Bounded nesting (Phase 20): adversarial depth fails cleanly
+// Bounded nesting: adversarial depth fails cleanly
 // ---------------------------------------------------------------------
 
 namespace {

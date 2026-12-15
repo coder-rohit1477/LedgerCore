@@ -12,7 +12,7 @@ namespace ledgercore::domain {
 // value-type semantics, unlike Account, which has identity and is
 // deliberately non-copyable.
 //
-// Design decision (Phase 2, Step 1): Money is backed by std::int64_t,
+// Design decision: Money is backed by std::int64_t,
 // never double/float. Binary floating point cannot exactly represent
 // most decimal fractions (0.1 + 0.2 != 0.3), which is disqualifying for
 // a system whose core invariant is that debits exactly equal credits.
@@ -26,10 +26,11 @@ namespace ledgercore::domain {
 //
 // Money deliberately does not support multiplication, division,
 // rounding, decimal-string parsing, or currency conversion. Each of
-// those requires information (a coefficient type, a rounding
-// convention, an exchange rate) that isn't known yet at this phase;
-// adding them now would mean guessing their shape. They belong to
-// whichever future module (Formula Engine, CLI) actually needs them.
+// those needs context Money does not have (a coefficient type, a
+// rounding convention, an exchange rate), so each lives with the caller
+// that has it: exact scaling and division in formula::Evaluator (via
+// Rational), decimal parsing in the CLI's parseAmount(). Currency
+// conversion is not supported anywhere.
 class Money {
 public:
     static constexpr std::int64_t kMinorUnitsPerMajorUnit = 100;

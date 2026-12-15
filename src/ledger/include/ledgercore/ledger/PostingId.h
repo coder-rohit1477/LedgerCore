@@ -4,14 +4,13 @@
 
 namespace ledgercore::ledger {
 
-// Stable identity for one posted transaction within a single Ledger,
-// distinct from any identity JournalEntry itself might gain in a future
-// phase. Ledger-assigned and monotonically increasing; only Ledger
-// constructs values of this type (see Ledger::commit()).
+// Stable identity for one posted transaction within a single Ledger.
+// Ledger-assigned and monotonically increasing; only Ledger constructs
+// values of this type (see Ledger::commit()).
 //
-// JournalEntry deliberately has no ID of its own (Phase 3 decision) --
-// this is the identity that Phase 3's header anticipated: it belongs to
-// the fact that an entry was posted, not to the entry itself.
+// JournalEntry deliberately has no ID of its own: identity belongs to the
+// fact that an entry was posted to a particular Ledger, not to the entry
+// value itself, which can be constructed, copied, and discarded freely.
 class PostingId {
 public:
     explicit PostingId(std::uint64_t value) noexcept : value_(value) {}

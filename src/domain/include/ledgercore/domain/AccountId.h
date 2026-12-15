@@ -7,10 +7,11 @@ namespace ledgercore::domain {
 // Stable, system-assigned identity for an Account, distinct from
 // AccountCode. Only ChartOfAccounts generates values of this type.
 //
-// This exists separately from AccountCode so that a future module (e.g.
-// Journal Entry) can reference an account by something that survives a
-// business-code renumbering -- if journal lines referenced AccountCode
-// directly, renaming "1110" to "1115" would silently orphan history.
+// This exists separately from AccountCode so that journal lines and
+// ledger balances reference an account by an identity that is not a
+// business code: if they referenced AccountCode directly, renumbering
+// "1110" to "1115" would silently orphan history. (Snapshots persist
+// AccountCode instead, and AccountIds are regenerated on load.)
 class AccountId {
 public:
     explicit AccountId(std::uint64_t value) noexcept : value_(value) {}

@@ -20,14 +20,14 @@ namespace ledgercore::domain {
 // enforce invariants -- unique codes, a single parent, AccountType
 // inheritance -- at one choke point instead of trusting every call site.
 //
-// Design decision (Phase 1, Step 1): a child Account always inherits its
+// Design decision: a child Account always inherits its
 // parent's AccountType. addChild() takes no AccountType parameter, so a
 // mismatched type is not just rejected -- it cannot be expressed. This
 // guarantees every branch of the tree represents exactly one accounting
 // category from root to leaf.
 //
-// Account holds no balance and no posting logic. Both belong to the
-// Ledger module, which does not exist yet in this phase.
+// Account holds no balance and no posting logic: balances belong to
+// ledger::Ledger and posting rules to posting::post().
 class Account {
 public:
     // Account has identity and lives only inside its ChartOfAccounts

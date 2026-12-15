@@ -254,7 +254,7 @@ TEST(ChartOfAccountsTest, DeepTreeDestructionDoesNotCrash) {
 }
 
 // ---------------------------------------------------------------------
-// Bounded depth and iterative traversal (Phase 20)
+// Bounded depth and iterative traversal
 // ---------------------------------------------------------------------
 
 namespace {

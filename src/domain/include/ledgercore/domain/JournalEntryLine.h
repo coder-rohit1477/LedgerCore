@@ -20,7 +20,7 @@ enum class DebitCreditSide {
 // One leg of a double-entry transaction: an account reference, a
 // strictly positive magnitude, and which side it belongs to.
 //
-// Design decision (Phase 3, Step 1): amount and side are separate
+// Design decision: amount and side are separate
 // fields (Money + DebitCreditSide), not a signed Money amount and not
 // independent debit/credit Money fields. A signed amount would overload
 // Money's generic sign with accounting meaning Money itself doesn't
@@ -37,7 +37,7 @@ enum class DebitCreditSide {
 // of the same fact (is "-$10 debit" the same as "$10 credit"?).
 //
 // AccountId is stored but never validated against a ChartOfAccounts --
-// that check belongs to the future Posting Engine, which is the only
+// that check belongs to posting::post(), the only
 // component that has both a JournalEntry and a specific chart to check
 // it against.
 class JournalEntryLine {

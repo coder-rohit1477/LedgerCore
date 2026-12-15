@@ -736,7 +736,7 @@ TEST(ClosingEngineTest, IndependentLedgersCloseIndependently) {
 }
 
 // ---------------------------------------------------------------------
-// Accounting-period locks vs. closing entries (Phase 18): separate
+// Accounting-period locks vs. closing entries: separate
 // operations -- closing transfers balances, locking forbids postings.
 // ---------------------------------------------------------------------
 

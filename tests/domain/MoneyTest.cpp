@@ -393,8 +393,8 @@ TEST(MoneyTest, RepeatedAdditionOfOneCentIsExactlyOneDollar) {
 }
 
 // ---------------------------------------------------------------------
-// Property-style tests (lightweight generators over GoogleTest, per the
-// Phase 0 decision to defer a dedicated property-based testing library).
+// Property-style tests (lightweight seeded generators over GoogleTest,
+// rather than a dedicated property-based testing library).
 // ---------------------------------------------------------------------
 
 TEST(MoneyPropertyTest, AdditionIsCommutativeWhenNoOverflowOccurs) {
