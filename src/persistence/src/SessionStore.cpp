@@ -7,6 +7,7 @@
 #include <memory>
 #include <ostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -28,6 +29,7 @@
 #include "ledgercore/posting/PostingEngine.h"
 #include "ledgercore/posting/PostingExceptions.h"
 
+#include "ChangeRecord.h"
 #include "DurableFile.h"
 #include "SnapshotStream.h"
 #include "TimestampConversion.h"
@@ -280,22 +282,86 @@ std::chrono::system_clock::time_point timePointFromNanos(std::int64_t nanos, con
 // Writing
 // ---------------------------------------------------------------------
 
-void writeAccount(std::ostream& out, const domain::Account& account) {
-    if (!isSafeUnquotedField(account.code().value())) {
-        throw PersistenceException("AccountCode '" + account.code().value()
+void ensureRepresentableCode(const domain::AccountCode& code) {
+    if (!isSafeUnquotedField(code.value())) {
+        throw PersistenceException("AccountCode '" + code.value()
                                     + "' cannot be represented in this file format (contains whitespace or '\"')");
-    }
-    const domain::Account* parent = account.parent();
-    if (parent == nullptr) {
-        out << "ACCOUNT ROOT " << account.code().value() << ' ' << accountTypeToToken(account.type()) << ' '
-            << escapeQuoted(account.name()) << '\n';
-    } else {
-        out << "ACCOUNT CHILD " << parent->code().value() << ' ' << account.code().value() << ' '
-            << escapeQuoted(account.name()) << '\n';
     }
 }
 
+void writeAccount(std::ostream& out, const domain::Account& account) {
+    const domain::Account* parent = account.parent();
+    out << (parent == nullptr ? detail::encodeRootAccount(account.code(), account.name(), account.type())
+                              : detail::encodeChildAccount(parent->code(), account.code(), account.name()));
+}
+
+std::string encodePeriodBounds(const domain::Period& period) {
+    if (!isSupportedPeriod(period)) {
+        throw PersistenceException("Accounting period [" + domain::formatUtc(period.start()) + ", "
+                                   + domain::formatUtc(period.end())
+                                   + ") is outside the supported date range "
+                                     "[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z]");
+    }
+    return std::to_string(nanosSinceEpoch(period.start())) + ' ' + std::to_string(nanosSinceEpoch(period.end()));
+}
+
 } // namespace
+
+namespace detail {
+
+std::string encodeRootAccount(const domain::AccountCode& code, const std::string& name, domain::AccountType type) {
+    ensureRepresentableCode(code);
+    return "ACCOUNT ROOT " + code.value() + ' ' + accountTypeToToken(type) + ' ' + escapeQuoted(name) + '\n';
+}
+
+std::string encodeChildAccount(const domain::AccountCode& parentCode, const domain::AccountCode& code,
+                               const std::string& name) {
+    ensureRepresentableCode(parentCode);
+    ensureRepresentableCode(code);
+    return "ACCOUNT CHILD " + parentCode.value() + ' ' + code.value() + ' ' + escapeQuoted(name) + '\n';
+}
+
+std::string encodeJournalEntry(const domain::JournalEntry& entry, const domain::ChartOfAccounts& chart) {
+    if (!isSupportedDate(entry.date())) {
+        throw PersistenceException("JournalEntry \"" + entry.description()
+                                    + "\" has a date outside the supported range "
+                                      "[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)");
+    }
+    std::string record = (entry.isClosing() ? "CLOSING " : "ENTRY ") + std::to_string(nanosSinceEpoch(entry.date()))
+                         + ' ' + escapeQuoted(entry.description()) + '\n';
+    for (const domain::JournalEntryLine& line : entry.lines()) {
+        const domain::Account* account = chart.findById(line.accountId());
+        if (account == nullptr) {
+            throw PersistenceException(
+                "cannot resolve a posted line's account while saving -- chart does not correspond to ledger");
+        }
+        if (!isSafeUnquotedField(account->code().value())) {
+            throw PersistenceException("AccountCode '" + account->code().value()
+                                        + "' cannot be represented in this file format");
+        }
+        record += (line.isDebit() ? "  DEBIT " : "  CREDIT ") + account->code().value() + ' '
+                  + std::to_string(line.amount().minorUnits()) + '\n';
+    }
+    return record;
+}
+
+std::string encodeDefinePeriod(const domain::Period& period) {
+    return "DEFINE-PERIOD " + encodePeriodBounds(period) + '\n';
+}
+
+std::string encodeClosePeriod(const domain::Period& period) {
+    return "CLOSE-PERIOD " + encodePeriodBounds(period) + '\n';
+}
+
+std::string encodeComputedDefinition(const formula::ComputedAccountName& name, const std::string& formulaSource) {
+    if (!isSafeUnquotedField(name.value())) {
+        throw PersistenceException("computed account name '" + name.value()
+                                    + "' cannot be represented in this file format");
+    }
+    return "COMPUTED " + name.value() + ' ' + escapeQuoted(formulaSource) + '\n';
+}
+
+} // namespace detail
 
 namespace detail {
 
@@ -316,50 +382,19 @@ void writeSnapshot(std::ostream& out, const domain::ChartOfAccounts& chart, cons
         [&out](const domain::Account& account, std::size_t /*depth*/) { writeAccount(out, account); });
 
     for (const ledger::PostedJournalEntry& posted : ledger.postedEntries()) {
-        const domain::JournalEntry& entry = posted.entry();
-        if (!isSupportedDate(entry.date())) {
-            throw PersistenceException("JournalEntry \"" + entry.description()
-                                        + "\" has a date outside the supported range "
-                                          "[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)");
-        }
-        out << (entry.isClosing() ? "CLOSING " : "ENTRY ") << nanosSinceEpoch(entry.date()) << ' ' << escapeQuoted(entry.description()) << '\n';
-        for (const domain::JournalEntryLine& line : entry.lines()) {
-            const domain::Account* account = chart.findById(line.accountId());
-            if (account == nullptr) {
-                throw PersistenceException(
-                    "cannot resolve a posted line's account while saving -- chart does not correspond to ledger");
-            }
-            if (!isSafeUnquotedField(account->code().value())) {
-                throw PersistenceException("AccountCode '" + account->code().value()
-                                            + "' cannot be represented in this file format");
-            }
-            out << (line.isDebit() ? "  DEBIT " : "  CREDIT ") << account->code().value() << ' '
-                << line.amount().minorUnits() << '\n';
-        }
+        out << encodeJournalEntry(posted.entry(), chart);
     }
 
     // Written after every journal record, in start order. The position is
     // cosmetic: load() applies periods only after replaying the whole
     // journal, wherever they appear.
     for (const ledger::AccountingPeriod& accountingPeriod : ledger.accountingPeriods()) {
-        const domain::Period& period = accountingPeriod.period();
-        if (!isSupportedPeriod(period)) {
-            throw PersistenceException("Accounting period [" + domain::formatUtc(period.start()) + ", "
-                                       + domain::formatUtc(period.end())
-                                       + ") is outside the supported date range "
-                                         "[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z]");
-        }
-        out << "PERIOD " << nanosSinceEpoch(period.start()) << ' ' << nanosSinceEpoch(period.end()) << ' '
+        out << "PERIOD " << encodePeriodBounds(accountingPeriod.period()) << ' '
             << (accountingPeriod.isClosed() ? "CLOSED" : "OPEN") << '\n';
     }
 
     for (const computed::ComputedAccountDefinition* definition : computedAccounts.definitions()) {
-        if (!isSafeUnquotedField(definition->name().value())) {
-            throw PersistenceException("computed account name '" + definition->name().value()
-                                        + "' cannot be represented in this file format");
-        }
-        out << "COMPUTED " << definition->name().value() << ' ' << escapeQuoted(definition->formulaSource())
-            << '\n';
+        out << encodeComputedDefinition(definition->name(), definition->formulaSource());
     }
 }
 
@@ -383,6 +418,19 @@ std::vector<std::string> readAllLines(std::istream& in) {
     return lines;
 }
 
+// The reading side of isSafeUnquotedField(): an account code or computed
+// account name read back must be one save() could write, else a loaded
+// session (or a replayed write-ahead log) could reach a state that can
+// never be saved again. Only a corrupted or hand-edited file can fail
+// this -- e.g. a quoted "10 00" read as an account code.
+const std::string& requireUnquotedField(const std::string& token, const char* what, std::size_t lineNumber) {
+    if (!isSafeUnquotedField(token)) {
+        throw PersistenceFormatException(std::string(what) + " '" + token + "' at line " + std::to_string(lineNumber)
+                                         + " contains whitespace or '\"'");
+    }
+    return token;
+}
+
 void parseAccountRecord(const std::vector<std::string>& tokens, std::size_t lineNumber, domain::ChartOfAccounts& chart,
                         const ledger::Ledger& ledger) {
     if (tokens.size() < 2) {
@@ -394,7 +442,8 @@ void parseAccountRecord(const std::vector<std::string>& tokens, std::size_t line
             throw PersistenceFormatException("malformed ACCOUNT ROOT record at line " + std::to_string(lineNumber));
         }
         const domain::AccountType type = tokenToAccountType(tokens[3], lineNumber);
-        chart.addRootAccount(domain::AccountCode(tokens[2]), tokens[4], type);
+        chart.addRootAccount(domain::AccountCode(requireUnquotedField(tokens[2], "AccountCode", lineNumber)), tokens[4],
+                             type);
     } else if (kind == "CHILD") {
         if (tokens.size() != 5) {
             throw PersistenceFormatException("malformed ACCOUNT CHILD record at line " + std::to_string(lineNumber));
@@ -408,7 +457,9 @@ void parseAccountRecord(const std::vector<std::string>& tokens, std::size_t line
         // genuine snapshot never trips this; a hand-edited file that
         // declares a child under an already-replayed posting target is
         // rejected exactly as the live CLI would reject it.
-        posting::addChildAccount(chart, ledger, *parent, domain::AccountCode(tokens[3]), tokens[4]);
+        posting::addChildAccount(chart, ledger, *parent,
+                                 domain::AccountCode(requireUnquotedField(tokens[3], "AccountCode", lineNumber)),
+                                 tokens[4]);
     } else {
         throw PersistenceFormatException("unknown ACCOUNT kind '" + kind + "' at line " + std::to_string(lineNumber));
     }
@@ -550,6 +601,24 @@ struct PendingPeriod {
     bool closed;
 };
 
+// tokens[1] and tokens[2] of a PERIOD, DEFINE-PERIOD, or CLOSE-PERIOD
+// record: start and end, in nanoseconds since the epoch.
+domain::Period parsePeriodBounds(const std::vector<std::string>& tokens, std::size_t lineNumber) {
+    const std::string& recordType = tokens[0];
+    const std::int64_t startNanos = parseInt64Field(tokens[1], recordType + " start", lineNumber);
+    const std::int64_t endNanos = parseInt64Field(tokens[2], recordType + " end", lineNumber);
+    if (startNanos < kMinSupportedNanos || startNanos >= kEndOfSupportedNanos || endNanos <= kMinSupportedNanos
+        || endNanos > kEndOfSupportedNanos) {
+        throw PersistenceFormatException(recordType + " bounds at line " + std::to_string(lineNumber)
+                                          + " are outside the supported date range");
+    }
+    // start >= end fails here (domain::InvalidPeriodException); overlaps
+    // and duplicates fail when the period is applied.
+    const std::chrono::system_clock::time_point start = timePointFromNanos(startNanos, recordType + " start", lineNumber);
+    const std::chrono::system_clock::time_point end = timePointFromNanos(endNanos, recordType + " end", lineNumber);
+    return domain::Period(start, end);
+}
+
 PendingPeriod parsePeriodRecord(const std::vector<std::string>& tokens, std::size_t lineNumber, std::int64_t version) {
     if (version < kFormatVersionWithPeriods) {
         throw PersistenceFormatException("PERIOD record at line " + std::to_string(lineNumber)
@@ -558,22 +627,11 @@ PendingPeriod parsePeriodRecord(const std::vector<std::string>& tokens, std::siz
     if (tokens.size() != 4) {
         throw PersistenceFormatException("malformed PERIOD record at line " + std::to_string(lineNumber));
     }
-    const std::int64_t startNanos = parseInt64Field(tokens[1], "PERIOD start", lineNumber);
-    const std::int64_t endNanos = parseInt64Field(tokens[2], "PERIOD end", lineNumber);
-    if (startNanos < kMinSupportedNanos || startNanos >= kEndOfSupportedNanos || endNanos <= kMinSupportedNanos
-        || endNanos > kEndOfSupportedNanos) {
-        throw PersistenceFormatException("PERIOD bounds at line " + std::to_string(lineNumber)
-                                          + " are outside the supported date range");
-    }
     const std::string& state = tokens[3];
     if (state != "OPEN" && state != "CLOSED") {
         throw PersistenceFormatException("unknown PERIOD state '" + state + "' at line " + std::to_string(lineNumber));
     }
-    // start >= end fails here (domain::InvalidPeriodException); overlaps
-    // and duplicates fail when the periods are applied.
-    const std::chrono::system_clock::time_point start = timePointFromNanos(startNanos, "PERIOD start", lineNumber);
-    const std::chrono::system_clock::time_point end = timePointFromNanos(endNanos, "PERIOD end", lineNumber);
-    return PendingPeriod{domain::Period(start, end), state == "CLOSED"};
+    return PendingPeriod{parsePeriodBounds(tokens, lineNumber), state == "CLOSED"};
 }
 
 void defineComputedRecord(const std::vector<std::string>& tokens, std::size_t lineNumber,
@@ -581,7 +639,8 @@ void defineComputedRecord(const std::vector<std::string>& tokens, std::size_t li
     if (tokens.size() != 3) {
         throw PersistenceFormatException("malformed COMPUTED record at line " + std::to_string(lineNumber));
     }
-    registry.define(formula::ComputedAccountName(tokens[1]), tokens[2]);
+    registry.define(formula::ComputedAccountName(requireUnquotedField(tokens[1], "computed account name", lineNumber)),
+                    tokens[2]);
 }
 
 // Restores the final period state through the Ledger's own API, after the
@@ -703,6 +762,52 @@ LoadedSession readSnapshot(std::istream& in) {
 
     applyPeriods(pendingPeriods, *ledgerPtr);
     return LoadedSession{std::move(chart), std::move(ledgerPtr), std::move(registry)};
+}
+
+void applyChange(const std::string& record, domain::ChartOfAccounts& chart, ledger::Ledger& ledger,
+                 computed::ComputedAccountRegistry& computedAccounts) {
+    std::istringstream in(record);
+    const std::vector<std::string> lines = readAllLines(in);
+    const std::vector<std::string> tokens =
+        lines.empty() || isBlank(lines[0]) ? std::vector<std::string>{} : tokenizeRecordLine(lines[0], 1);
+    if (tokens.empty()) {
+        throw PersistenceFormatException("empty change record");
+    }
+    const std::string& recordType = tokens[0];
+
+    // The record's extent is checked before anything is applied, so a
+    // rejected record changes nothing. Only an entry continues past its
+    // first line, and only with indented lines, which replayJournalRecord()
+    // consumes in full (an indented line that is not DEBIT/CREDIT throws
+    // there, before posting).
+    const bool isJournalRecord = recordType == "ENTRY" || recordType == "CLOSING";
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        if (!isJournalRecord || isBlank(lines[i]) || std::isspace(static_cast<unsigned char>(lines[i].front())) == 0) {
+            throw PersistenceFormatException("unexpected line " + std::to_string(i + 1)
+                                              + " after the end of a change record");
+        }
+    }
+
+    std::size_t index = 1;
+    if (recordType == "ACCOUNT") {
+        parseAccountRecord(tokens, 1, chart, ledger);
+    } else if (recordType == "ENTRY" || recordType == "CLOSING") {
+        replayJournalRecord(tokens, 1, kFormatVersionWithPeriods, lines, index, chart, ledger);
+    } else if (recordType == "DEFINE-PERIOD" || recordType == "CLOSE-PERIOD") {
+        if (tokens.size() != 3) {
+            throw PersistenceFormatException("malformed " + recordType + " record at line 1");
+        }
+        const domain::Period period = parsePeriodBounds(tokens, 1);
+        if (recordType == "DEFINE-PERIOD") {
+            ledger.defineAccountingPeriod(period);
+        } else {
+            ledger.closeAccountingPeriod(period);
+        }
+    } else if (recordType == "COMPUTED") {
+        defineComputedRecord(tokens, 1, computedAccounts);
+    } else {
+        throw PersistenceFormatException("unknown change record type '" + recordType + "'");
+    }
 }
 
 } // namespace detail
