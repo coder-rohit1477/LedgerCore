@@ -1,6 +1,6 @@
 // Process-level tests: each spawns the actual built ledgercore_cli binary
-// against a small script (see the "Input Modes" section of the Phase 11
-// design) and asserts on its combined stdout+stderr and exit code. These
+// against a small script (in --script mode or as piped REPL input) and
+// asserts on its combined stdout+stderr and exit code. These
 // verify CLI wiring and presentation only -- every accounting invariant
 // exercised along the way (balance checks, account resolution, period
 // boundaries, report equations) is already covered by the existing
@@ -337,7 +337,7 @@ TEST(CliEndToEndTest, ReplFailedLoadPrintsErrorAndSessionRemainsUsable) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 14 regressions
+// Regressions: posted accounts can't become groups; supported date range
 // ---------------------------------------------------------------------
 
 TEST(CliEndToEndTest, CreateChildUnderPostedAccountExitsWithCodeTwo) {
@@ -354,7 +354,7 @@ TEST(CliEndToEndTest, CreateChildUnderPostedAccountExitsWithCodeTwo) {
 }
 
 TEST(CliEndToEndTest, ReplRejectedChildUnderPostedAccountKeepsSessionSaveableAndReloadable) {
-    // The exact Phase 13 reproduction: previously create-child succeeded,
+    // Regression reproduction: previously create-child succeeded,
     // trial-balance then failed as unbalanced, and the saved snapshot
     // could not be reloaded. Now create-child is rejected, and every
     // later step succeeds against an intact session.
@@ -408,7 +408,7 @@ TEST(CliEndToEndTest, PostWithDateOutsideSupportedRangeExitsWithCodeOne) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 15 regressions
+// Regressions: calendar-date validation; balance sheet net income
 // ---------------------------------------------------------------------
 
 TEST(CliEndToEndTest, PostWithImpossibleCalendarDateExitsWithCodeOne) {
@@ -500,7 +500,7 @@ TEST(CliEndToEndTest, BalanceSheetAsOfShowsNetIncomeOnlyUpToCutoff) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 17: close
+// close
 // ---------------------------------------------------------------------
 
 namespace {
@@ -609,7 +609,7 @@ TEST(CliEndToEndTest, ClosedSessionSavesAsV2AndReloadsWithSameReports) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 18: accounting periods
+// period: accounting periods
 // ---------------------------------------------------------------------
 
 TEST(CliEndToEndTest, PeriodCreateCloseListAndBackdatedPostingRejected) {
@@ -692,7 +692,7 @@ TEST(CliEndToEndTest, ClosedPeriodSurvivesSaveAndLoad) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 19: journal
+// journal
 // ---------------------------------------------------------------------
 
 namespace {
@@ -780,7 +780,7 @@ TEST(CliEndToEndTest, JournalRejectsInvalidFiltersWithUsageExitCode) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 20: adversarial snapshots fail cleanly, never crash the CLI
+// Adversarial snapshots fail cleanly, never crash the CLI
 // ---------------------------------------------------------------------
 
 TEST(CliEndToEndTest, LoadingA100000LevelSnapshotFailsCleanlyAndTheSessionSurvives) {

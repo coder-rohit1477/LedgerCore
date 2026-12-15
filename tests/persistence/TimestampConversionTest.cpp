@@ -78,7 +78,7 @@ TEST(TimestampConversionTest, CoarseTicksRejectWhatTheyCannotRepresent) {
     expectExactOrRejected<Seconds>();
 }
 
-// The Phase 24 defect: truncation toward zero moved 1969-12-31T23:59:59.999999999
+// Regression: truncation toward zero moved 1969-12-31T23:59:59.999999999
 // to exactly 1970-01-01T00:00:00 on a microsecond clock -- a different day.
 // It must be rejected, never moved, and an exactly representable pre-1970
 // instant must keep its (negative) value.

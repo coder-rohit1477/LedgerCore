@@ -781,7 +781,7 @@ TEST(ComputedAccountRegistryPropertyTest, EvaluatingNeverMutatesLedgerAcrossMany
 }
 
 // ---------------------------------------------------------------------
-// Per-call memoization and the evaluation budget (Phase 20)
+// Per-call memoization and the evaluation budget
 // ---------------------------------------------------------------------
 
 namespace {

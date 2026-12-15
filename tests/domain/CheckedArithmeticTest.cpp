@@ -1,6 +1,6 @@
 // The single checked-arithmetic implementation shared by Money, Rational,
-// and the formula Evaluator (Phase 20). Boundary values -- especially
-// INT64_MIN, where Phase 14 found undefined behavior -- are pinned here,
+// and the formula Evaluator. Boundary values -- especially INT64_MIN,
+// where undefined behavior was once found -- are pinned here,
 // at compile time where possible.
 
 #include <gtest/gtest.h>

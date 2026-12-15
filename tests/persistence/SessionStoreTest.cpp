@@ -987,7 +987,7 @@ TEST(SessionStoreTest, SaveLoadSaveIsByteIdenticalWhenStateIsUnchanged) {
 }
 
 // ---------------------------------------------------------------------
-// Posted leaf can never become a group (Phase 14, P0-1)
+// Posted leaf can never become a group
 // ---------------------------------------------------------------------
 
 TEST(SessionStoreTest, ChildAddedViaLedgerAwarePathAfterUnrelatedPostingsReloads) {
@@ -1024,7 +1024,7 @@ TEST(SessionStoreTest, ChildAddedViaLedgerAwarePathAfterUnrelatedPostingsReloads
 }
 
 TEST(SessionStoreTest, RejectedChildUnderPostedLeafLeavesSessionSaveableAndReloadable) {
-    // The Phase 13 reproduction, at library level: post to 1000, then try
+    // Regression reproduction, at library level: post to 1000, then try
     // to give it a child. That attempt is now rejected, so the session
     // keeps a valid shape and its snapshot reloads (previously: save
     // succeeded, load failed with "Cannot post to non-leaf account").
@@ -1072,7 +1072,7 @@ TEST(SessionStoreTest, HandCraftedChildUnderAlreadyPostedAccountIsRejectedOnLoad
 }
 
 // ---------------------------------------------------------------------
-// Supported date range (Phase 14, P1-3)
+// Supported date range
 // ---------------------------------------------------------------------
 
 namespace {
@@ -1218,7 +1218,7 @@ TEST(SessionStoreTest, LoadRejectsPersistedDatesOutsideSupportedRange) {
     const std::vector<std::string> outOfRange = {
         "-2208988800000000001",  // 1 ns before 1900-01-01
         "7258118400000000000",   // 2200-01-01 itself (exclusive end)
-        "-8032952073709551616",  // the wrapped value Phase 13 observed for 2300-01-01
+        "-8032952073709551616",  // the wrapped value once observed for 2300-01-01
         "9223372036854775807",   // std::int64_t max
         "-9223372036854775808",  // std::int64_t min
     };
@@ -1230,7 +1230,7 @@ TEST(SessionStoreTest, LoadRejectsPersistedDatesOutsideSupportedRange) {
 }
 
 // ---------------------------------------------------------------------
-// Closing entries: CLOSING records, format v1/v2 (Phase 17)
+// Closing entries: CLOSING records, format v1/v2
 // ---------------------------------------------------------------------
 
 namespace {
@@ -1360,7 +1360,7 @@ TEST(SessionStoreTest, V2SnapshotIsAcceptedAndUnknownVersionStillRejected) {
     LoadedSession loaded = ledgercore::persistence::load(file.path());
     EXPECT_NE(loaded.chart->findByCode(AccountCode("1000")), nullptr);
 
-    // v3 (accounting periods) is supported since Phase 18; the next
+    // v3 (accounting periods) is the newest supported version; the next
     // unknown version must still be rejected.
     writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v4\nCURRENCY USD\n");
     EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceVersionException);
@@ -1477,7 +1477,7 @@ TEST(SessionStoreTest, ClosingRecordDateOutsideSupportedRangeIsRejected) {
 }
 
 // ---------------------------------------------------------------------
-// Accounting periods: PERIOD records, format v3 (Phase 18)
+// Accounting periods: PERIOD records, format v3
 // ---------------------------------------------------------------------
 
 namespace {
@@ -1828,7 +1828,7 @@ TEST(SessionStoreTest, MalformedPeriodAndMalformedJournalReportTheFirstProblemIn
 }
 
 // ---------------------------------------------------------------------
-// Journal queries are unaffected by save/load (Phase 19)
+// Journal queries are unaffected by save/load
 // ---------------------------------------------------------------------
 
 namespace {
@@ -1912,7 +1912,7 @@ TEST(SessionStoreTest, JournalQueriesAreIdenticalAfterReloadForEachFormatVersion
 }
 
 // ---------------------------------------------------------------------
-// Phase 20: bounded charts/formulas, unchanged output, mutation smoke
+// Bounded charts/formulas, unchanged output, mutation smoke
 // ---------------------------------------------------------------------
 
 namespace {
@@ -2156,7 +2156,7 @@ TEST(SessionStorePropertyTest, SaveIsDeterministicAcrossRepeatedCallsWithUnchang
 }
 
 // ---------------------------------------------------------------------
-// Persisted timestamps load exactly or not at all (Phase 25)
+// Persisted timestamps load exactly or not at all
 // ---------------------------------------------------------------------
 //
 // Snapshots store nanoseconds; a platform whose system_clock is coarser
@@ -2237,7 +2237,7 @@ TEST(SessionStoreTest, MicrosecondAlignedDatesLoadExactlyOnEveryPlatform) {
     }
 }
 
-// The Phase 24 reproduction: 1969-12-31T23:59:59.999999999 used to load on
+// Regression reproduction: 1969-12-31T23:59:59.999999999 used to load on
 // a microsecond clock as exactly 1970-01-01T00:00:00, leaving 1969 and
 // changing as-of and date-range results. It is now either kept exactly
 // (still in 1969) or rejected -- never moved into the next day.
@@ -2304,7 +2304,7 @@ TEST(SessionStoreTest, PeriodBoundsLoadExactlyOrAreRejected) {
 }
 
 // ---------------------------------------------------------------------
-// Non-ASCII paths (Phase 26)
+// Non-ASCII paths
 // ---------------------------------------------------------------------
 //
 // Characters outside the active narrow code page (here CJK and Greek) are

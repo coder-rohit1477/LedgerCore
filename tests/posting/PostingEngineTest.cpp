@@ -323,7 +323,7 @@ TEST(PostingEngineTest, LegitimateNegativeBalanceIsPermitted) {
 }
 
 TEST(PostingEngineTest, PostingTheSameEntryTwiceIsNotIdempotentByDesign) {
-    // Idempotency is explicitly deferred (Phase 4 design): JournalEntry
+    // Idempotency is not implemented: JournalEntry
     // has no identity, so PostingEngine cannot detect "this was already
     // posted." Calling post() twice posts twice -- pinned here as current,
     // documented behavior, not a permanent guarantee.
@@ -1161,7 +1161,7 @@ TEST(PostingEngineTest, BackdatedClosingEntryIntoClosedPeriodIsRejected) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 20: O(1) posting-history check, deterministic closing errors
+// O(1) posting-history check, deterministic closing errors
 // ---------------------------------------------------------------------
 
 TEST(LedgerPostingHistoryTest, HistoryIsFalseUntilPostedThenTrueForever) {

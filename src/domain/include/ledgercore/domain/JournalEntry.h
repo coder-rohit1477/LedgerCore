@@ -40,19 +40,19 @@ inline constexpr std::chrono::microseconds kClosingCutoffOffset{1};
 // An immutable, internally-balanced double-entry transaction: a date, a
 // required description, and a fixed set of lines.
 //
-// Design decision (Phase 3, Step 1): the transaction date is a bare
+// Design decision: the transaction date is a bare
 // std::chrono::system_clock::time_point, not a custom wrapper. Every
 // time_point is definitionally a valid point in time -- there's no
 // analogous "invalid" state the way an empty AccountCode is invalid --
 // so a wrapper would add ceremony without buying any real safety.
 //
-// JournalEntry has no ID of its own. No aggregate root exists yet to
-// assign or consume one; the Ledger/Posting Engine phases will decide
-// the right identity scheme when they actually need it.
+// JournalEntry has no ID of its own: identity is assigned on posting,
+// as a ledger::PostingId, because it belongs to the fact that an entry
+// was posted to a particular Ledger rather than to the entry value.
 //
 // JournalEntry does not validate that its lines' AccountIds exist
 // anywhere -- it has no dependency on ChartOfAccounts, by design. That
-// check belongs to the future Posting Engine, which is the only
+// check belongs to posting::post(), the only
 // component that has both a JournalEntry and a specific chart to check
 // it against. This mirrors the local-vs-global invariant split already
 // used for Account (validates locally) and ChartOfAccounts (validates

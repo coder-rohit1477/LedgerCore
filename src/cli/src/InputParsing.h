@@ -10,8 +10,8 @@
 
 namespace ledgercore::cli {
 
-// The five, and only five, text-to-domain-type translations the CLI owns
-// (see the Phase 11 design). Each throws CliUsageError for a syntax
+// The five, and only five, text-to-domain-type translations the CLI owns.
+// Each throws CliUsageError for a syntax
 // problem InputParsing itself detects; where the target domain type
 // already validates its own shape (AccountCode, Currency), that type's
 // constructor is called directly and its own ledgercore::LedgerException
@@ -34,9 +34,8 @@ domain::Currency parseCurrency(const std::string& text);
 // A decimal amount such as "250.00" or "-0.10". Splits the text into a
 // major-units integer and a minor-units integer (1 fractional digit is
 // treated as tenths, 2 as hundredths) and calls
-// domain::Money::fromMajorUnits() -- per that factory's own documented
-// design, decimal-string parsing was deliberately left for "whichever
-// future module (Formula Engine, CLI) actually needs it." Throws
+// domain::Money::fromMajorUnits() -- Money itself deliberately has no
+// decimal-string parser (see Money.h), so the CLI owns this. Throws
 // CliUsageError for a structurally malformed string (e.g. "12.3.4",
 // "abc", more than two fractional digits); domain::Money::fromMajorUnits()
 // itself may still throw domain::InvalidMoneyException or

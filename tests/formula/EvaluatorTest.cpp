@@ -279,7 +279,7 @@ TEST(EvaluatorTest, ScalarDivisionByZeroThrows) {
     EXPECT_THROW(evaluateFormula("1 / 0", resolver), FormulaEvaluationException);
 }
 
-// The two formula-text reproductions from the Phase 13 audit: both build
+// Two regression reproductions as formula text: both build
 // std::int64_t::min() exactly from literals (0 - max - 1) and then divide
 // so that Rational sign normalization would have to negate it. Each must
 // throw, never invoke signed-overflow UB (checked under UBSan).

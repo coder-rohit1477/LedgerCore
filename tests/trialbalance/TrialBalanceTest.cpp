@@ -1546,7 +1546,7 @@ TEST(TrialBalanceTest, ExcludeHasNoEffectWithoutClosingEntries) {
 }
 
 // ---------------------------------------------------------------------
-// Phase 20: deep trees, and one implementation behind every form
+// Deep trees, and one implementation behind every form
 // ---------------------------------------------------------------------
 
 TEST(TrialBalanceTest, MaximumDepthChartProducesItsDeepestLeaf) {
