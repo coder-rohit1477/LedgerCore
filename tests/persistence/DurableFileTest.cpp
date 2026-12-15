@@ -11,8 +11,8 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <system_error>
 
@@ -28,8 +28,12 @@ using ledgercore::persistence::detail::DurableFileWriter;
 using ledgercore::persistence::detail::replaceFileDurably;
 
 std::string readRawFile(const std::filesystem::path& path) {
+    // Via rdbuf(), as SessionStoreTest does: constructing a std::string from
+    // istreambuf_iterators trips a GCC 13 -Wnull-dereference false positive.
     std::ifstream in(path, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
 }
 
 void writeRawFile(const std::filesystem::path& path, const std::string& content) {
