@@ -205,6 +205,33 @@ void DurableFileWriter::abandon() noexcept {
 #endif
 }
 
+#ifndef _WIN32
+namespace {
+
+struct DirectorySyncResult {
+    bool opened = false;
+    int error = 0;  // 0, or the errno of the failed open or sync
+};
+
+// Syncs a directory, making changes to its entries (a rename, a created
+// or removed file) durable. A file system that cannot sync directories
+// counts as success.
+DirectorySyncResult syncDirectoryEntries(const std::filesystem::path& directory) noexcept {
+    int dirFd = -1;
+    do {
+        dirFd = ::open(directory.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (dirFd < 0 && errno == EINTR);
+    if (dirFd < 0) {
+        return DirectorySyncResult{false, lastError()};
+    }
+    const int syncError = fullSync(dirFd);
+    ::close(dirFd);
+    return DirectorySyncResult{true, syncError != 0 && !isSyncUnsupported(syncError) ? syncError : 0};
+}
+
+} // namespace
+#endif
+
 void replaceFileDurably(const std::filesystem::path& from, const std::filesystem::path& to) {
 #ifdef _WIN32
     // WRITE_THROUGH: MoveFileExW returns only once the rename has been
@@ -225,22 +252,25 @@ void replaceFileDurably(const std::filesystem::path& from, const std::filesystem
     if (directory.empty()) {
         directory = ".";
     }
-    int dirFd = -1;
-    do {
-        dirFd = ::open(directory.c_str(), O_RDONLY | O_CLOEXEC);
-    } while (dirFd < 0 && errno == EINTR);
-    if (dirFd < 0) {
-        throw PersistenceException("snapshot written to " + to.u8string()
-                                   + ", but its directory could not be opened to make the write durable: "
-                                   + describeSystemError(lastError()));
+    const DirectorySyncResult result = syncDirectoryEntries(directory);
+    if (result.error != 0) {
+        throw PersistenceException("snapshot written to " + to.u8string() + ", but its directory could not be "
+                                   + (result.opened ? "synced" : "opened") + " to make the write durable: "
+                                   + describeSystemError(result.error));
     }
-    const int syncError = fullSync(dirFd);
-    ::close(dirFd);
-    if (syncError != 0 && !isSyncUnsupported(syncError)) {
-        throw PersistenceException("snapshot written to " + to.u8string()
-                                   + ", but its directory could not be synced to make the write durable: "
-                                   + describeSystemError(syncError));
+#endif
+}
+
+void syncDirectory(const std::filesystem::path& directory) {
+#ifndef _WIN32
+    const DirectorySyncResult result = syncDirectoryEntries(directory);
+    if (result.error != 0) {
+        throw PersistenceException("could not " + std::string(result.opened ? "sync" : "open")
+                                   + " directory " + directory.u8string() + " to make a change to it durable: "
+                                   + describeSystemError(result.error));
     }
+#else
+    static_cast<void>(directory);
 #endif
 }
 

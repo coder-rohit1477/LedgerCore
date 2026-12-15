@@ -6,6 +6,7 @@
 # redundancy already fixed once in the CLI's own CMakeLists.txt.
 add_executable(ledgercore_persistence_tests
     ChangeRecordTest.cpp
+    DataDirectoryTest.cpp
     DurableFileTest.cpp
     SessionStoreTest.cpp
     TimestampConversionTest.cpp
