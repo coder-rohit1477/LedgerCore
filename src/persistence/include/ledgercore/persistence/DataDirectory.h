@@ -129,11 +129,11 @@ public:
 private:
     DataDirectory(std::filesystem::path directory, std::unique_ptr<detail::LockedFile> lock);
 
-    // Appends record to the log, then calls apply. Refuses if broken;
-    // becomes broken if the log fails, or if apply throws after the
-    // record was logged.
+    // Appends record to the log, then calls apply and returns what it
+    // returns. Refuses if broken; becomes broken if the log fails, or if
+    // apply throws after the record was logged.
     template <typename Apply>
-    void logThenApply(const std::string& record, Apply&& apply);
+    decltype(auto) logThenApply(const std::string& record, Apply&& apply);
     void ensureUsable() const;
 
     std::filesystem::path directory_;
