@@ -5,12 +5,13 @@
 # directly here would just reintroduce the "ignoring duplicate libraries"
 # redundancy already fixed once in the CLI's own CMakeLists.txt.
 add_executable(ledgercore_persistence_tests
+    DurableFileTest.cpp
     SessionStoreTest.cpp
     TimestampConversionTest.cpp
 )
 
-# TimestampConversionTest exercises a persistence-internal header
-# (src/persistence/src/TimestampConversion.h), which is not installed.
+# TimestampConversionTest and DurableFileTest exercise persistence-internal
+# headers (src/persistence/src/), which are not installed.
 target_include_directories(ledgercore_persistence_tests
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src/persistence/src

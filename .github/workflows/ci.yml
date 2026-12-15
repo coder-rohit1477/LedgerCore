@@ -2,7 +2,9 @@
 # run on every push to main and every pull request.
 #
 #   build-test   GCC, Release: configure, build, full CTest suite; reports
-#                compiler warnings; checks the source tree stays clean.
+#                compiler warnings; checks via strace that saves sync the
+#                file, rename, then sync the directory; checks the source
+#                tree stays clean.
 #   sanitizers   GCC, Debug, LEDGERCORE_SANITIZE=ON (ASan + UBSan, via
 #                cmake/Sanitizers.cmake): configure, build, full CTest suite.
 #                GCC's sanitizer runtimes (libasan, libubsan) are hard
@@ -61,6 +63,33 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build/release --output-on-failure --parallel "$(nproc)"
+
+      # Unit tests can check what a save leaves on disk, not whether it was
+      # flushed before the rename. Run the demo (two saves) under strace and
+      # require, for each save: fsync of the .tmp file, then the rename,
+      # then fsync of the directory -- the order that survives power loss.
+      - name: Verify durable save order (strace)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends strace
+          mkdir -p build/strace
+          cd build/strace
+          dir=$(pwd -P)
+          strace -f -y -o ../strace.log -e trace=fsync,fdatasync,rename,renameat,renameat2 \
+            ../release/src/cli/ledgercore --script ../../examples/demo.txt > /dev/null
+          order=$(awk -v dir="$dir" '
+            / = 0$/ && /fsync\(/ && /\.snapshot\.tmp>\)/       { printf "sync-file "; next }
+            / = 0$/ && /rename/ && /\.snapshot\.tmp"/           { printf "rename "; next }
+            / = 0$/ && /fsync\(/ && index($0, "<" dir ">)") > 0 { printf "sync-dir "; next }
+          ' ../strace.log)
+          expected="sync-file rename sync-dir sync-file rename sync-dir "
+          echo "Observed: ${order}"
+          if [ "$order" != "$expected" ]; then
+            echo "::error::Save did not sync the file, rename, then sync the directory. Expected: ${expected}"
+            cat ../strace.log
+            exit 1
+          fi
+          cmp demo.snapshot demo-reloaded.snapshot
 
       - name: Check source tree is clean
         run: |
