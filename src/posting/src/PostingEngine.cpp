@@ -233,11 +233,11 @@ ledger::PostingId post(const domain::JournalEntry& entry,
     return commit(prepare(entry, chart, ledger), chart, ledger);
 }
 
-domain::Account& addChildAccount(domain::ChartOfAccounts& chart,
-                                 const ledger::Ledger& ledger,
-                                 domain::Account& parent,
-                                 domain::AccountCode code,
-                                 std::string name) {
+void checkCanAddChildAccount(const domain::ChartOfAccounts& chart,
+                             const ledger::Ledger& ledger,
+                             const domain::Account& parent,
+                             const domain::AccountCode& code,
+                             const std::string& name) {
     // Only consult ledger for an Account that genuinely belongs to chart:
     // a foreign parent's AccountId is meaningless against this ledger, and
     // must still be rejected by chart's own ForeignAccountException.
@@ -247,6 +247,15 @@ domain::Account& addChildAccount(domain::ChartOfAccounts& chart,
             "Cannot add a child to account " + parent.code().value()
             + ": it has posting history, and a group account cannot be a posting target");
     }
+    chart.checkCanAddChildAccount(parent, code, name);
+}
+
+domain::Account& addChildAccount(domain::ChartOfAccounts& chart,
+                                 const ledger::Ledger& ledger,
+                                 domain::Account& parent,
+                                 domain::AccountCode code,
+                                 std::string name) {
+    checkCanAddChildAccount(chart, ledger, parent, code, name);
     return chart.addChildAccount(parent, std::move(code), std::move(name));
 }
 

@@ -167,6 +167,16 @@ ledger::PostingId post(const domain::JournalEntry& entry,
 // chart-level rule (foreign parent, duplicate code, empty name) is still
 // enforced there, with chart and ledger both left unchanged on any
 // failure.
+// Throws exactly what addChildAccount(chart, ledger, parent, code, name)
+// would, and changes nothing (see
+// ChartOfAccounts::checkCanAddRootAccount()). addChildAccount() runs this
+// same check.
+void checkCanAddChildAccount(const domain::ChartOfAccounts& chart,
+                             const ledger::Ledger& ledger,
+                             const domain::Account& parent,
+                             const domain::AccountCode& code,
+                             const std::string& name);
+
 domain::Account& addChildAccount(domain::ChartOfAccounts& chart,
                                  const ledger::Ledger& ledger,
                                  domain::Account& parent,

@@ -56,6 +56,9 @@ private:
 
     Account(AccountId id, AccountCode code, std::string name, AccountType type, Account* parent);
 
+    // Throws InvalidAccountException for a name an Account cannot have.
+    static void ensureValidName(const std::string& name);
+
     // Constructs a child owned by this Account, inheriting this
     // Account's type. Returns a non-owning pointer to the new child.
     Account* addChild(AccountId id, AccountCode code, std::string name);

@@ -5,6 +5,7 @@
 
 #include "ledgercore/domain/AccountId.h"
 #include "ledgercore/domain/ChartOfAccounts.h"
+#include "ledgercore/domain/JournalEntry.h"
 #include "ledgercore/domain/Money.h"
 #include "ledgercore/ledger/Ledger.h"
 #include "ledgercore/ledger/PostingId.h"
@@ -53,8 +54,24 @@ struct ClosingResult {
 // plus anything TrialBalance::generateAsOf() or posting::post() throws
 // (e.g. domain::MoneyOverflowException), each of which leaves the Ledger
 // unchanged.
+// planClosing() followed by posting::post() of the planned entry.
 ClosingResult closeTemporaryAccounts(const domain::ChartOfAccounts& chart, ledger::Ledger& ledger,
                                      domain::AccountId retainedEarnings, std::chrono::system_clock::time_point cutoff,
                                      std::string description = "Closing entry");
+
+// The closing entry closeTemporaryAccounts() would post, without posting
+// it: for callers that must do something between building the entry and
+// posting it (e.g. record it in a write-ahead log, via posting::prepare()
+// and posting::commit()). Same rules and exceptions as
+// closeTemporaryAccounts(), except those posting itself raises; changes
+// nothing.
+struct ClosingPlan {
+    domain::JournalEntry entry;  // JournalEntryKind::Closing
+    domain::Money netIncome;     // as in ClosingResult
+};
+
+ClosingPlan planClosing(const domain::ChartOfAccounts& chart, const ledger::Ledger& ledger,
+                        domain::AccountId retainedEarnings, std::chrono::system_clock::time_point cutoff,
+                        std::string description = "Closing entry");
 
 } // namespace ledgercore::closing

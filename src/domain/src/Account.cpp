@@ -13,7 +13,11 @@ Account::Account(AccountId id, AccountCode code, std::string name, AccountType t
       type_(type),
       parent_(parent),
       depth_(parent == nullptr ? 1 : parent->depth_ + 1) {
-    if (name_.empty()) {
+    ensureValidName(name_);
+}
+
+void Account::ensureValidName(const std::string& name) {
+    if (name.empty()) {
         throw InvalidAccountException("Account name must not be empty");
     }
 }

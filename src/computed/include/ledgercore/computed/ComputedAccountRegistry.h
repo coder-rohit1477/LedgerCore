@@ -47,6 +47,13 @@ public:
     // parse.
     const ComputedAccountDefinition& define(formula::ComputedAccountName name, std::string formulaSource);
 
+    // Throws exactly what define(name, formulaSource) would, and changes
+    // nothing: once it returns, that call can fail only for lack of
+    // memory. For callers that must act between validating a definition
+    // and storing it (e.g. record it in a write-ahead log first). Parses
+    // formulaSource, as define() does.
+    void checkCanDefine(const formula::ComputedAccountName& name, const std::string& formulaSource) const;
+
     const ComputedAccountDefinition* find(const formula::ComputedAccountName& name) const;
 
     // Insertion order.
@@ -69,6 +76,8 @@ public:
     domain::Money evaluate(const formula::ComputedAccountName& name, const formula::AccountResolver& realResolver) const;
 
 private:
+    void ensureNotDefined(const formula::ComputedAccountName& name) const;
+
     std::unordered_map<std::string, std::unique_ptr<ComputedAccountDefinition>> definitionsByName_;
     std::vector<std::string> insertionOrder_;
 };
