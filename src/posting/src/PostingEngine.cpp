@@ -130,11 +130,10 @@ void ensureClosingEntryIsComplete(const domain::JournalEntry& entry, const domai
 
 } // namespace
 
-ledger::PostingId post(const domain::JournalEntry& entry,
+PreparedPosting prepare(const domain::JournalEntry& entry,
                         const domain::ChartOfAccounts& chart,
-                        ledger::Ledger& ledger) {
-    // Phase 1: validate. No Ledger state is touched below this point
-    // until every line has been checked.
+                        const ledger::Ledger& ledger) {
+    // Phase 1: validate. ledger is only read here and in phase 2.
     if (entry.currency() != ledger.currency()) {
         throw ledger::LedgerCurrencyMismatchException(
             "JournalEntry currency " + entry.currency().code() + " does not match Ledger currency "
@@ -173,8 +172,8 @@ ledger::PostingId post(const domain::JournalEntry& entry,
 
     // Phase 2: compute. Aggregate duplicate AccountId lines into one net
     // delta per account, then compute each affected account's new
-    // balance. Still no Ledger mutation: MoneyOverflowException here
-    // leaves the Ledger untouched.
+    // balance. MoneyOverflowException here rejects the entry before
+    // anything is applied.
     std::vector<std::pair<domain::AccountId, domain::Money>> deltas;
     std::unordered_map<std::uint64_t, std::size_t> deltaIndexByAccountId;
     for (std::size_t i = 0; i < entry.lines().size(); ++i) {
@@ -201,8 +200,37 @@ ledger::PostingId post(const domain::JournalEntry& entry,
         ensureClosingEntryIsComplete(entry, chart, ledger, deltas);
     }
 
-    // Phase 3: commit. Everything fallible has already succeeded.
-    return ledger.commit(entry, std::move(newBalances));
+    // Phase 3 is commit(), which applies exactly this result.
+    return PreparedPosting(entry, std::move(newBalances), chart, ledger);
+}
+
+ledger::PostingId commit(PreparedPosting&& prepared,
+                         const domain::ChartOfAccounts& chart,
+                         ledger::Ledger& ledger) {
+    if (prepared.chart_ == nullptr || prepared.ledger_ == nullptr) {
+        throw StalePreparedPostingException("This prepared posting was already committed or moved from");
+    }
+    if (prepared.chart_ != &chart || prepared.ledger_ != &ledger) {
+        throw StalePreparedPostingException("This prepared posting was prepared for a different chart or ledger");
+    }
+    if (prepared.chartRevision_ != chart.revision() || prepared.ledgerRevision_ != ledger.revision()) {
+        throw StalePreparedPostingException(
+            "The chart or ledger changed after this posting was prepared; prepare it again");
+    }
+
+    // Everything fallible has already succeeded in prepare(). Ledger::commit
+    // moves from prepared only once it can no longer fail, so on
+    // std::bad_alloc prepared is still whole and this call can be retried.
+    const ledger::PostingId id = ledger.commit(std::move(prepared.entry_), std::move(prepared.newBalances_));
+    prepared.chart_ = nullptr;
+    prepared.ledger_ = nullptr;
+    return id;
+}
+
+ledger::PostingId post(const domain::JournalEntry& entry,
+                        const domain::ChartOfAccounts& chart,
+                        ledger::Ledger& ledger) {
+    return commit(prepare(entry, chart, ledger), chart, ledger);
 }
 
 domain::Account& addChildAccount(domain::ChartOfAccounts& chart,

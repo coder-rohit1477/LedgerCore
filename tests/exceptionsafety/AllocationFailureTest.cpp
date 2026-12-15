@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <new>
@@ -120,7 +121,10 @@ using ledgercore::domain::JournalEntryLine;
 using ledgercore::domain::Money;
 using ledgercore::formula::ComputedAccountName;
 using ledgercore::ledger::Ledger;
+using ledgercore::posting::commit;
 using ledgercore::posting::post;
+using ledgercore::posting::PreparedPosting;
+using ledgercore::posting::prepare;
 
 namespace {
 
@@ -196,6 +200,36 @@ TEST(AllocationFailureTest, PostingIsAllOrNothingUnderAllocationFailure) {
 
     EXPECT_GT(failures, 0);
     EXPECT_EQ(books.ledger.postedEntries().size(), 2u);
+    EXPECT_EQ(books.ledger.balance(books.rent), usd(30));
+    EXPECT_EQ(books.ledger.balance(books.cash), usd(70));
+}
+
+TEST(AllocationFailureTest, AFailedCommitLeavesThePreparedPostingIntactForRetry) {
+    // A write-ahead log records a PreparedPosting before committing it, so
+    // a commit that fails must not consume it: the very same object is
+    // retried below after every injected failure, until it succeeds.
+    Books books;
+    const std::vector<Money> before = books.balances();
+    const std::uint64_t revisionBefore = books.ledger.revision();
+    PreparedPosting prepared = prepare(
+        JournalEntry::create(day(2), "Rent", {JournalEntryLine::debit(books.rent, usd(30)),
+                                              JournalEntryLine::credit(books.cash, usd(30))}),
+        books.chart, books.ledger);
+
+    const int failures = runWithEveryAllocationFailing(
+        [&] { commit(std::move(prepared), books.chart, books.ledger); },
+        [&] {
+            EXPECT_EQ(books.ledger.postedEntries().size(), 1u);
+            EXPECT_EQ(books.balances(), before);
+            EXPECT_FALSE(books.ledger.hasPostingHistory(books.rent));
+            EXPECT_EQ(books.ledger.revision(), revisionBefore);
+            EXPECT_EQ(prepared.entry().description(), "Rent");  // NOLINT(bugprone-use-after-move)
+            EXPECT_EQ(prepared.entry().lines().size(), 2u);     // NOLINT(bugprone-use-after-move)
+        });
+
+    EXPECT_GT(failures, 0);
+    EXPECT_EQ(books.ledger.postedEntries().size(), 2u);
+    EXPECT_EQ(books.ledger.postedEntries().back().entry().description(), "Rent");
     EXPECT_EQ(books.ledger.balance(books.rent), usd(30));
     EXPECT_EQ(books.ledger.balance(books.cash), usd(70));
 }

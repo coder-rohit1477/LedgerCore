@@ -98,6 +98,14 @@ public:
 
     std::vector<const Account*> rootAccounts() const;
 
+    // Increases by exactly 1 on every successful change to the chart (a
+    // root or child account added) and never on a failed one. Lets a
+    // caller detect, in O(1), that the chart changed since it last looked
+    // -- posting::commit() uses it to refuse a PreparedPosting whose
+    // validation the chart may since have invalidated (e.g. a prepared
+    // posting target that has since gained a child and become a group).
+    std::uint64_t revision() const noexcept { return revision_; }
+
     // Visits every account exactly once in pre-order -- each root in
     // insertion order, every account before its children, children in
     // insertion order -- passing its depth (1 for a root). Iterative, so
@@ -141,6 +149,7 @@ private:
     std::unordered_map<std::string, Account*> codeIndex_;
     std::unordered_map<std::uint64_t, Account*> idIndex_;
     std::uint64_t nextId_ = 1;
+    std::uint64_t revision_ = 0;
 };
 
 } // namespace ledgercore::domain

@@ -21,12 +21,12 @@ This is a systems-design and testing-focused portfolio project. It is **not** pr
 Each item below is backed by the test suite or CI in this repository unless marked as a measurement.
 
 - **Exact money.** `Money` is `std::int64_t` minor units, never floating point; every arithmetic operation is overflow-checked before it executes, including `INT64_MIN` negation. Formulas use exact `Rational` arithmetic.
-- **Double-entry invariants.** A `JournalEntry` cannot be constructed unbalanced; `posting::post` is the only way to change a `Ledger` and validates everything before mutating anything; every generated Trial Balance verifies `totalDebits == totalCredits`; the Balance Sheet identity is checked across randomized posting sequences.
+- **Double-entry invariants.** A `JournalEntry` cannot be constructed unbalanced; posting is the only way to change a `Ledger`, and `posting::prepare` validates everything before `posting::commit` mutates anything; every generated Trial Balance verifies `totalDebits == totalCredits`; the Balance Sheet identity is checked across randomized posting sequences.
 - **Determinism.** Reports are ordered by account code, never by hash-map order; save → load → save is byte-identical (tested, and checked again by the demo); a closing entry's timestamp is persisted identically on every platform.
 - **Exception safety.** Posting, closing, adding accounts, and defining computed accounts are all-or-nothing. A dedicated test binary replaces the global allocator and re-runs each operation with every one of its allocations failing in turn, checking that no observable state changed.
 - **Persistence through the front door.** Loading a snapshot rebuilds the session by replaying every journal entry through `posting::post`, so a hand-edited file is held to exactly the rules live callers are; a failed load never yields a partial session.
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 769 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus an `strace` check that every save syncs the file, renames it, then syncs the directory; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 786 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus an `strace` check that every save syncs the file, renames it, then syncs the directory; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
@@ -70,7 +70,10 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - Atomic failure — a rejected posting leaves the Ledger completely unchanged
 - Normal-balance-signed balances via one shared sign convention
 - Append-only posted-entry history
-- A single, explicit posting boundary (`posting::post`) — nothing else can mutate a `Ledger`
+- A single, explicit posting boundary (`posting::commit`, which `posting::post` calls) — nothing else can mutate a `Ledger`
+- Two-step posting for callers that must act in between (e.g. a write-ahead log): `posting::prepare` runs every check and returns a `PreparedPosting` without changing anything; `posting::commit` applies it and cannot fail for a business reason. `post` is `prepare` then `commit`
+- Stale preparations are refused: `ChartOfAccounts` and `Ledger` each expose a `revision()` that increases on every successful change, and `commit` rejects a `PreparedPosting` if either moved on since `prepare` (e.g. a target leaf that has since gained a child), for a different chart or ledger, or one already committed
+- A `commit` that fails on allocation leaves both the Ledger and the `PreparedPosting` intact, so the same commit can be retried
 
 ### Trial Balance
 - Cumulative Trial Balance (`generate`)
@@ -168,11 +171,11 @@ Modules form strict layers; each one depends only on modules in lower rows (arro
  domain         Account, ChartOfAccounts, Money, Currency, JournalEntry, Period, NormalBalance
 ```
 
-`domain` depends on nothing but the C++ standard library, and a lower layer never depends on, includes, or links against a higher one. The only upward *names* are two forward-declared `friend` grants used for access control: `Ledger` admits only `posting::post` to mutate it, and `ChartOfAccounts` admits only `posting::addChildAccount` to attach child accounts. Neither includes a higher-layer header or links a higher-layer library. This graph is verified against the CMake target links and the `#include` graph, not assumed from design intent.
+`domain` depends on nothing but the C++ standard library, and a lower layer never depends on, includes, or links against a higher one. The only upward *names* are two forward-declared `friend` grants used for access control: `Ledger` admits only `posting::commit` to mutate it, and `ChartOfAccounts` admits only `posting::addChildAccount` to attach child accounts. Neither includes a higher-layer header or links a higher-layer library. This graph is verified against the CMake target links and the `#include` graph, not assumed from design intent.
 
 Why the layers look this way:
 
-- **`posting` is the single mutation choke point.** Every balance change — live, from `closing`, or replayed by `persistence` — goes through `posting::post`, which runs every check before changing anything. Ledger-level rules (known leaf accounts only, matching currency, period locks, closing-entry completeness) are enforced in one place and cannot be bypassed; balance itself is guaranteed earlier, since an unbalanced `JournalEntry` cannot be constructed.
+- **`posting` is the single mutation choke point.** Every balance change — live, from `closing`, or replayed by `persistence` — goes through `posting::post` — `posting::prepare`, which runs every check, then `posting::commit`, which changes the Ledger only if neither the chart nor the Ledger changed in between. Ledger-level rules (known leaf accounts only, matching currency, period locks, closing-entry completeness) are enforced in one place and cannot be bypassed; balance itself is guaranteed earlier, since an unbalanced `JournalEntry` cannot be constructed.
 - **`domain::NormalBalance` is the only sign authority.** `isDebitNormal` / `signedEffect` / `debitCreditPresentation` define debit/credit polarity once; `posting`, `trialbalance`, `reporting`, and `closing` all reuse them, and computed `#code` references read the balances they produced.
 - **`persistence` reconstructs state through normal posting.** A snapshot stores the chart, journal history, accounting periods, and computed definitions — never balances. Loading replays history through the public APIs, so balances are always re-derived and a hand-edited file faces the same rules as a live caller.
 - **Reports consume trial-balance state.** Balance Sheet and Income Statement are built from an already-generated `TrialBalance`, so every report agrees with the trial balance it came from; nothing is cached.
@@ -357,7 +360,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**769 tests**, all passing: 767 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**786 tests**, all passing: 784 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
@@ -666,7 +669,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 - **Domain-first architecture** — every dependency arrow points toward `domain`; nothing in `domain` knows any other module exists.
 - **Explicit invariants, enforced structurally where possible** — e.g. the Chart of Accounts tree cannot contain a cycle because the API to construct one doesn't exist, not because a runtime check rejects it.
 - **Immutable value/domain objects** — `Money`, `Currency`, `JournalEntry`, `Account`, `Period`, and generated snapshots (`TrialBalance`, `BalanceSheet`, `IncomeStatement`) have no setters and no path to a partially-valid state.
-- **Validate-then-commit** — `posting::post` and `ChartOfAccounts` mutation both run every fallible check before touching any persistent state, so a rejected operation leaves nothing changed.
+- **Validate-then-commit** — posting (`posting::prepare`, then `posting::commit`) and `ChartOfAccounts` mutation both run every fallible check before touching any persistent state, so a rejected operation leaves nothing changed.
 - **Exact monetary arithmetic** — `Money` and `Rational` are backed by `std::int64_t` with overflow checked before every operation; there is no floating point anywhere in an accounting calculation.
 - **Single source of truth for normal-balance rules** — `domain::isDebitNormal` / `signedEffect` / `debitCreditPresentation` are defined once and reused by `posting`, `trialbalance`, `reporting`, and `closing`.
 - **Deterministic output** — the same inputs always produce the same `TrialBalance`, `BalanceSheet`, `IncomeStatement`, or formula evaluation result.
@@ -688,7 +691,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, snapshot persistence, and the `ledgercore` CLI.
 
-- 769 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 786 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 

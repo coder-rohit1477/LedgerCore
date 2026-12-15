@@ -22,6 +22,7 @@ Account& ChartOfAccounts::addRootAccount(AccountCode code, std::string name, Acc
         topLevelAccounts_.pop_back();
         throw;
     }
+    ++revision_;
     return *raw;
 }
 
@@ -65,6 +66,7 @@ Account& ChartOfAccounts::addChildAccount(Account& parent, AccountCode code, std
         parent.children_.pop_back();  // parent is left exactly as before
         throw;
     }
+    ++revision_;
     return *child;
 }
 

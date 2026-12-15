@@ -53,6 +53,7 @@ void Ledger::defineAccountingPeriod(const domain::Period& period) {
             return start < candidate.period().start();
         });
     accountingPeriods_.insert(position, AccountingPeriod(period));
+    ++revision_;
 }
 
 void Ledger::closeAccountingPeriod(const domain::Period& period) {
@@ -63,6 +64,7 @@ void Ledger::closeAccountingPeriod(const domain::Period& period) {
                                                              + " is already closed");
             }
             existing.state_ = AccountingPeriodState::Closed;
+            ++revision_;
             return;
         }
     }
@@ -83,8 +85,8 @@ static_assert(std::is_nothrow_move_constructible_v<PostedJournalEntry>,
               "appending a PostedJournalEntry into reserved capacity must not throw");
 static_assert(std::is_nothrow_move_assignable_v<domain::Money>, "storing a new balance must not throw");
 
-PostingId Ledger::commit(domain::JournalEntry entry,
-                          std::vector<std::pair<domain::AccountId, domain::Money>> newBalances) {
+PostingId Ledger::commit(domain::JournalEntry&& entry,
+                          std::vector<std::pair<domain::AccountId, domain::Money>>&& newBalances) {
     // Strong exception guarantee, so balances_ and postedEntries_ stay in
     // sync even if an allocation fails: every step that can allocate runs
     // before anything observable changes (or is rolled back), and the
@@ -118,7 +120,8 @@ PostingId Ledger::commit(domain::JournalEntry entry,
         throw;
     }
 
-    // Nothing below can throw.
+    // Nothing below can throw; entry and newBalances are moved from only
+    // here, so a failure above leaves the caller's copies intact.
     for (std::size_t i = 0; i < newBalances.size(); ++i) {
         *slots[i] = std::move(newBalances[i].second);
     }
@@ -127,6 +130,7 @@ PostingId Ledger::commit(domain::JournalEntry entry,
         ++closingEntryCount_;
     }
     postedEntries_.push_back(PostedJournalEntry(id, std::move(entry), std::chrono::system_clock::now()));
+    ++revision_;
     return id;
 }
 
