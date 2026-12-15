@@ -26,3 +26,7 @@ ledgercore_add_fuzzer(cli CliFuzzer.cpp ledgercore_cli_logic)
 ledgercore_add_fuzzer(wal WalFuzzer.cpp ledgercore_persistence)
 # WalFormat.h is a persistence-internal (not installed) header.
 target_include_directories(ledgercore_wal_fuzzer PRIVATE ${PROJECT_SOURCE_DIR}/src/persistence/src)
+
+ledgercore_add_fuzzer(change ChangeFuzzer.cpp ledgercore_persistence)
+# ChangeRecord.h and SnapshotStream.h are persistence-internal headers.
+target_include_directories(ledgercore_change_fuzzer PRIVATE ${PROJECT_SOURCE_DIR}/src/persistence/src)

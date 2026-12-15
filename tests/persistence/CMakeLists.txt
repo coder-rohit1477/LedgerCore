@@ -5,6 +5,7 @@
 # directly here would just reintroduce the "ignoring duplicate libraries"
 # redundancy already fixed once in the CLI's own CMakeLists.txt.
 add_executable(ledgercore_persistence_tests
+    ChangeRecordTest.cpp
     DurableFileTest.cpp
     SessionStoreTest.cpp
     TimestampConversionTest.cpp
@@ -22,6 +23,7 @@ target_include_directories(ledgercore_persistence_tests
 target_link_libraries(ledgercore_persistence_tests
     PRIVATE
         ledgercore_persistence
+        ledgercore_closing
         ledgercore_reporting
         ledgercore_journalquery
         ledgercore_test_support

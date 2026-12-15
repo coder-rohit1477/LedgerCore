@@ -833,6 +833,20 @@ TEST(SessionStoreTest, InvalidNumericFieldThrowsFormatException) {
     EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceFormatException);
 }
 
+// A file save() could never have written: loading it would give a
+// session that cannot be saved again.
+TEST(SessionStoreTest, CodesAndNamesSaveCouldNotWriteAreRejected) {
+    for (const std::string& record :
+         {std::string("ACCOUNT ROOT 1\"1 Asset \"Quote in code\"\n"),
+          std::string("ACCOUNT ROOT \"10 00\" Asset \"Space in code\"\n"),
+          std::string("ACCOUNT ROOT 1000 Asset \"Cash\"\nACCOUNT CHILD 1000 \"10 10\" \"Space in child code\"\n"),
+          std::string("COMPUTED \"a b\" \"1\"\n"), std::string("COMPUTED a\"b \"1\"\n")}) {
+        const ScopedTempFile file(uniqueTempPath("unwritable_field"));
+        writeRawFile(file.path(), validHeaderAndCurrency() + record);
+        EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceFormatException) << record;
+    }
+}
+
 TEST(SessionStoreTest, UnknownAccountTypeTokenThrowsFormatException) {
     const ScopedTempFile file(uniqueTempPath("bad_account_type"));
     writeRawFile(file.path(), validHeaderAndCurrency() + "ACCOUNT ROOT 1000 NotARealType \"Cash\"\n");

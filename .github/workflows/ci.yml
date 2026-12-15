@@ -218,7 +218,7 @@ jobs:
 
       - name: Fuzz (60 s per target)
         run: |
-          for target in snapshot formula cli wal; do
+          for target in snapshot formula cli wal change; do
             mkdir -p "build/fuzz-work/$target" build/fuzz-artifacts
             cp fuzz/corpus/$target/* "build/fuzz-work/$target/"
             "build/fuzz/fuzz/ledgercore_${target}_fuzzer" -max_total_time=60 -timeout=5 -rss_limit_mb=2048 \
