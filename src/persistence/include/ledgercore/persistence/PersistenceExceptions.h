@@ -36,4 +36,14 @@ public:
     explicit PersistenceVersionException(const std::string& message) : PersistenceException(message) {}
 };
 
+// The write-ahead log contains damage that cannot be an interrupted final
+// append: a bad file header, or a record that fails its checksum with
+// further data after it, or a record with an out-of-order sequence
+// number. Recovery stops rather than silently dropping acknowledged
+// changes; the message gives the byte offset.
+class WalCorruptionException : public PersistenceException {
+public:
+    explicit WalCorruptionException(const std::string& message) : PersistenceException(message) {}
+};
+
 } // namespace ledgercore::persistence
