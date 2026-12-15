@@ -27,6 +27,7 @@
 #include "ledgercore/formula/Evaluator.h"
 #include "ledgercore/formula/Parser.h"
 #include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/persistence/DataDirectory.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/persistence/SessionStore.h"
 #include "ledgercore/posting/PostingEngine.h"
@@ -58,13 +59,13 @@ const domain::Account& resolvePostingAccount(const LedgerSession& session, const
 void executeAccountCreateRoot(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
     const domain::AccountType type = parseAccountType(pc.type);
     const domain::AccountCode code = parseAccountCode(pc.code);
-    const domain::Account& account = session.chart().addRootAccount(code, pc.name, type);
+    const domain::Account& account = session.addRootAccount(code, pc.name, type);
     out << "created root account " << account.code().value() << " \"" << account.name() << "\"\n";
 }
 
 void executeAccountCreateChild(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
     const domain::AccountCode parentCode = parseAccountCode(pc.parentCode);
-    domain::Account* parent = session.chart().findByCode(parentCode);
+    const domain::Account* parent = session.chart().findByCode(parentCode);
     if (parent == nullptr) {
         throw CliUsageError("no such parent account: '" + pc.parentCode + "'");
     }
@@ -74,8 +75,7 @@ void executeAccountCreateChild(const ParsedCommand& pc, LedgerSession& session, 
     // Held by pointer: the returned Account lives in the chart, but GCC's
     // -Wdangling-reference heuristic flags binding a reference returned
     // from a call that takes by-value temporaries (code, name).
-    const domain::Account* const account =
-        &posting::addChildAccount(session.chart(), session.ledger(), *parent, code, pc.name);
+    const domain::Account* const account = &session.addChildAccount(*parent, code, pc.name);
     out << "created child account " << account->code().value() << " \"" << account->name() << "\" under "
         << parent->code().value() << "\n";
 }
@@ -106,7 +106,7 @@ void executePost(const ParsedCommand& pc, LedgerSession& session, std::ostream& 
     }
 
     const domain::JournalEntry entry = domain::JournalEntry::create(date, pc.description, std::move(lines));
-    const ledger::PostingId id = posting::post(entry, session.chart(), session.ledger());
+    const ledger::PostingId id = session.post(entry);
     out << "posted entry #" << id.value() << "\n";
 }
 
@@ -163,7 +163,7 @@ void executeFormulaEval(const ParsedCommand& pc, LedgerSession& session, std::os
 }
 
 void executeComputedDefine(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
-    session.computedAccounts().define(formula::ComputedAccountName(pc.computedName), pc.expression);
+    session.defineComputedAccount(formula::ComputedAccountName(pc.computedName), pc.expression);
     out << "defined computed account " << pc.computedName << "\n";
 }
 
@@ -186,6 +186,10 @@ void executeSave(const ParsedCommand& pc, LedgerSession& session, std::ostream& 
 }
 
 void executeLoad(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
+    if (session.dataDirectory() != nullptr) {
+        throw CliUsageError("'load' is not available with --data-dir: the data directory is the ledger (run "
+                            "ledgercore without --data-dir to work with a snapshot file)");
+    }
     // persistence::load() does every fallible step (parsing, replaying
     // through posting::post()) before it ever returns -- if it throws,
     // execution never reaches replaceState(), and the session is left
@@ -199,10 +203,13 @@ void executeLoad(const ParsedCommand& pc, LedgerSession& session, std::ostream& 
 void executeClose(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
     const domain::Account& retainedEarnings = resolvePostingAccount(session, pc.retainedEarningsCode);
     const std::chrono::system_clock::time_point cutoff = parseDate(pc.asOf);
-    const closing::ClosingResult result =
-        closing::closeTemporaryAccounts(session.chart(), session.ledger(), retainedEarnings.id(), cutoff);
-    out << "posted closing entry #" << result.postingId.value() << " into " << retainedEarnings.code().value()
-        << " as of " << pc.asOf << " (net income " << result.netIncome.toString() << ")\n";
+    // closing::closeTemporaryAccounts(), with the entry posted through the
+    // session so a durable session logs it.
+    const closing::ClosingPlan plan =
+        closing::planClosing(session.chart(), session.ledger(), retainedEarnings.id(), cutoff);
+    const ledger::PostingId postingId = session.post(plan.entry);
+    out << "posted closing entry #" << postingId.value() << " into " << retainedEarnings.code().value()
+        << " as of " << pc.asOf << " (net income " << plan.netIncome.toString() << ")\n";
 }
 
 domain::Period parsePeriodArgs(const ParsedCommand& pc) {
@@ -210,12 +217,12 @@ domain::Period parsePeriodArgs(const ParsedCommand& pc) {
 }
 
 void executePeriodCreate(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
-    session.ledger().defineAccountingPeriod(parsePeriodArgs(pc));
+    session.defineAccountingPeriod(parsePeriodArgs(pc));
     out << "created accounting period [" << pc.periodStart << ", " << pc.periodEnd << ") (open)\n";
 }
 
 void executePeriodClose(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
-    session.ledger().closeAccountingPeriod(parsePeriodArgs(pc));
+    session.closeAccountingPeriod(parsePeriodArgs(pc));
     out << "closed accounting period [" << pc.periodStart << ", " << pc.periodEnd
         << "): postings dated inside it are now rejected\n";
 }
@@ -240,6 +247,18 @@ void executeJournal(const ParsedCommand& pc, LedgerSession& session, std::ostrea
         query = query.withKind(journalquery::EntryKindFilter::ClosingOnly);
     }
     printJournal(out, journalquery::findJournalEntries(session.ledger(), query), session.chart(), session.currency());
+}
+
+void executeCheckpoint(LedgerSession& session, std::ostream& out) {
+    persistence::DataDirectory* directory = session.dataDirectory();
+    if (directory == nullptr) {
+        throw CliUsageError("'checkpoint' needs a data directory (run ledgercore with --data-dir <dir>)");
+    }
+    if (directory->checkpoint()) {
+        out << "checkpoint: snapshot of change " << directory->lastCheckpoint() << " written, log restarted\n";
+    } else {
+        out << "checkpoint: no change since the last checkpoint (change " << directory->lastCheckpoint() << ")\n";
+    }
 }
 
 void execute(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
@@ -300,6 +319,9 @@ void execute(const ParsedCommand& pc, LedgerSession& session, std::ostream& out)
             return;
         case CommandKind::Journal:
             executeJournal(pc, session, out);
+            return;
+        case CommandKind::Checkpoint:
+            executeCheckpoint(session, out);
             return;
         case CommandKind::Exit:
             return;

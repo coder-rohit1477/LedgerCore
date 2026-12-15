@@ -19,6 +19,7 @@ gtest_discover_tests(ledgercore_cli_unit_tests)
 # needs the built binary's path rather than a link dependency.
 add_executable(ledgercore_cli_e2e_tests
     CliEndToEndTest.cpp
+    CliCrashRecoveryTest.cpp
 )
 
 target_link_libraries(ledgercore_cli_e2e_tests

@@ -10,7 +10,7 @@ LedgerCore is a from-scratch double-entry bookkeeping engine: a Chart of Account
 
 It was designed as a reusable accounting *engine* rather than a single application: every accounting fact — an account, a journal entry, a posted balance, a report line — has exactly one authoritative representation and exactly one place where the rules governing it are enforced. Normal-balance sign conventions, balance checks, and overflow handling each exist in one location and are reused everywhere they're needed, rather than being re-derived per module.
 
-The domain/ledger/posting/trialbalance/formula/computed/reporting core has no dependency on any presentation or storage layer. Two thin layers sit on top of it: `persistence` (save/load of a whole session to a versioned text snapshot) and `cli` (an interactive REPL and a `--script` batch mode). There is no network interface, server, or database.
+The domain/ledger/posting/trialbalance/formula/computed/reporting core has no dependency on any presentation or storage layer. Two thin layers sit on top of it: `persistence` (save/load of a whole session to a versioned text snapshot, and data directories that make every change durable as it is made, through a write-ahead log) and `cli` (an interactive REPL and a `--script` batch mode). There is no network interface or server.
 
 This is a systems-design and testing-focused portfolio project. It is **not** production banking or accounting software, and makes no claim to regulatory compliance, multi-currency conversion, tax handling, or any other capability real accounting software would require.
 
@@ -25,8 +25,9 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Determinism.** Reports are ordered by account code, never by hash-map order; save → load → save is byte-identical (tested, and checked again by the demo); a closing entry's timestamp is persisted identically on every platform.
 - **Exception safety.** Posting, closing, adding accounts, and defining computed accounts are all-or-nothing. A dedicated test binary replaces the global allocator and re-runs each operation with every one of its allocations failing in turn, checking that no observable state changed.
 - **Persistence through the front door.** Loading a snapshot rebuilds the session by replaying every journal entry through `posting::post`, so a hand-edited file is held to exactly the rules live callers are; a failed load never yields a partial session.
+- **Crash-safe data directories.** With `--data-dir`, every change is checked without being made, appended to a write-ahead log and synced to stable storage, and only then made — so a change is reported only once it would survive a crash or power loss, and a rejected change is never logged. Each log record has separate header and payload CRC32C checksums, so a torn final record (a change never reported as made) is told apart from corruption; checkpoints swap in a new snapshot and an empty log, and are safe to interrupt at every step. An end-to-end test drives the real CLI and `SIGKILL`s it 25 times, mid-command and mid-checkpoint, checking that every acknowledged change survives; `strace` in CI checks that every append is synced.
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 855 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 865 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
@@ -132,11 +133,15 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - All-or-nothing load: a malformed or invalid file throws and never yields a partial session
 - Atomic, durable save: write a temporary file, flush it to stable storage (`fsync`; `F_FULLFSYNC` on macOS; `FlushFileBuffers` on Windows), rename it over the target, then sync the directory so the rename survives power loss too
 - Supported journal-entry dates: `[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)`; out-of-range dates are rejected on save, on load, and by the CLI, never clamped
+- Data directories (`persistence::DataDirectory`): a snapshot plus a write-ahead log of every change since — `snapshot-N` (the ledger after changes 1..N), `wal-(N+1)`, and a `LOCK` held while open. Each change is checked (`checkCan…` / `posting::prepare`, throwing exactly what the change would), encoded as one snapshot-format record, appended and synced, then made; opening replays the log over the newest snapshot. The directory owns the ledger and exposes it read-only, so nothing changes it except through the log
+- Write-ahead log: little-endian records with a header CRC32C and a payload CRC32C. A torn final record is removed on open; any other damage, a missing range of changes, or a logged change that cannot be replayed is reported as corruption and nothing is repaired. A failed write or sync is never retried (Linux may already have dropped the unwritten pages): the directory refuses changes until reopened
+- `checkpoint()` writes a snapshot of the current change, starts an empty log, and removes the files they supersede; opening completes a checkpoint interrupted at any step
 - Timestamps are stored in nanoseconds and loaded exactly or not at all: a timestamp finer than the loading platform's clock (microseconds on macOS, 100 ns with MSVC, nanoseconds on Linux) is rejected rather than rounded, since rounding could move an entry or period bound across a day, period, or as-of boundary. Microsecond-aligned timestamps — including every CLI date and closing entry — load on every supported platform
 
 ### Command-Line Interface
 - `ledgercore` with no arguments starts an interactive REPL; `ledgercore --script <file>` runs commands from a file; `ledgercore --version` prints the version
-- Commands: `account`, `post`, `trial-balance`, `balance-sheet`, `income-statement`, `formula eval`, `computed`, `close`, `period`, `journal`, `save`, `load`, `exit`
+- `ledgercore --data-dir <dir>` (with or without `--script`) keeps the ledger in a data directory: every change is durable once it is reported, and the next run recovers it. `checkpoint` compacts the log; `load` is refused, since the directory is the ledger
+- Commands: `account`, `post`, `trial-balance`, `balance-sheet`, `income-statement`, `formula eval`, `computed`, `close`, `period`, `journal`, `save`, `load`, `checkpoint`, `exit`
 - Dates are `YYYY-MM-DD` (UTC midnight), validated against real calendar days and the supported range
 - `load` replaces the whole session atomically; a failed load leaves the current session untouched
 
@@ -153,7 +158,7 @@ Modules form strict layers; each one depends only on modules in lower rows (arro
 ```
  cli            the ledgercore executable: REPL / --script, parsing, formatting
   │
- persistence    versioned snapshot save/load ─► posting, computed
+ persistence    snapshots, write-ahead log, data directories ─► posting, computed
   │
  reporting · closing · computed · journalquery
   │   reporting    ─► trialbalance        (Balance Sheet, Income Statement)
@@ -360,7 +365,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**855 tests**, all passing: 853 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; three POSIX-only write-ahead log tests — a real `EFBIG` write failure, of the log and of a data directory, and a `SIGKILL`-ed writer — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**865 tests**, all passing: 863 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; four POSIX-only tests — a real `EFBIG` write failure, of the log and of a data directory, a `SIGKILL`-ed log writer, and a `SIGKILL`-ed CLI — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
@@ -537,12 +542,26 @@ Seed corpora live in `fuzz/corpus/<target>/` and token dictionaries in `fuzz/dic
 The executable is built at `build/src/cli/ledgercore` (with Visual Studio generators, `build\src\cli\<config>\ledgercore.exe`). A new session uses USD; a loaded snapshot keeps the currency it was saved with.
 
 ```sh
-build/src/cli/ledgercore                    # interactive REPL
+build/src/cli/ledgercore                    # interactive REPL, in memory
 build/src/cli/ledgercore --script session.txt
+build/src/cli/ledgercore --data-dir books   # REPL; every change saved to books/ as it is made
+build/src/cli/ledgercore --data-dir books --script session.txt
 build/src/cli/ledgercore --version          # prints the version, e.g. 1.1.0, and exits 0
 ```
 
-`--version` prints only the version number — the CMake `project()` version, the same one the installed package reports — and exits without starting a session. Any other argument combination prints `usage: ledgercore [--script <path> | --version]` and exits with code `1`.
+`--version` prints only the version number — the CMake `project()` version, the same one the installed package reports — and exits without starting a session. Any other argument combination prints `usage: ledgercore [--data-dir <dir>] [--script <path>] | --version` and exits with code `1`.
+
+With `--data-dir`, a missing or empty directory is created as a new ledger (in USD); a directory holding anything else is refused and left untouched, as is one another `ledgercore` process has open. A session in a data directory looks like this — killing the process at any point loses nothing it reported as done:
+
+```
+$ ledgercore --data-dir books
+LedgerCore CLI -- data directory books; every change is saved as it is made.
+Recovered change 41 (6 replayed from the log after the snapshot of change 35).
+ledgercore> post --date 2026-03-01 --description Sale --debit 1000:12.50 --credit 4000:12.50
+posted entry #39
+ledgercore> checkpoint
+checkpoint: snapshot of change 42 written, log restarted
+```
 
 Example script:
 
@@ -683,6 +702,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 - **One currency per ledger.** Cross-currency arithmetic is rejected, and there is no currency conversion.
 - **Final-state persistence, not an audit log.** Snapshots record each accounting period's current state, not when it was locked; posting timestamps (`postedAt`) are not persisted.
 - **Accounting periods cannot be reopened** (`Open → Closed` is one-way).
+- **One process per data directory.** A data directory is locked while open; there is no concurrent access, replication, or log shipping. The log is compacted only by an explicit `checkpoint`.
 - **At most 1,000 closing entries per ledger.** Closing validation replays history, and the cap bounds that cost; it is a limit, not an incremental algorithm.
 - **Memory is not bounded.** The resource limits bound recursion and time, not input size (see [Resource Limits](#resource-limits-and-complexity)).
 - **Static libraries only, no prebuilt binaries.** LedgerCore is built from source with CMake; there is no shared-library build option and no package-manager (vcpkg/Conan) recipe.
@@ -691,9 +711,9 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 ## 15. Current Status
 
-Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, snapshot persistence, and the `ledgercore` CLI.
+Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), and the `ledgercore` CLI.
 
-- 855 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 865 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 

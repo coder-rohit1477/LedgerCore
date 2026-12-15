@@ -148,7 +148,7 @@ RunResult runWithArguments(const std::string& arguments, const std::string& inpu
     return result;
 }
 
-const std::string kUsageLine = "usage: ledgercore [--script <path> | --version]\n";
+const std::string kUsageLine = "usage: ledgercore [--data-dir <dir>] [--script <path>] | --version\n";
 
 } // namespace
 
@@ -913,7 +913,9 @@ TEST(CliEndToEndTest, VersionCombinedWithOtherArgumentsIsAUsageError) {
 }
 
 TEST(CliEndToEndTest, UnknownOptionIsAUsageErrorAndStartsNoSession) {
-    for (const std::string arguments : {"--bogus", "-v", "--VERSION", "--script"}) {
+    for (const std::string arguments :
+         {"--bogus", "-v", "--VERSION", "--script", "--data-dir", "--data-dir a --data-dir b",
+          "--script a.txt --script b.txt", "--data-dir a --bogus x", "--data-dir a --script"}) {
         const RunResult result = runWithArguments(arguments, "formula eval 1 + 1\n");
         EXPECT_EQ(result.exitCode, 1) << arguments;
         EXPECT_EQ(result.output, kUsageLine) << arguments;
@@ -957,4 +959,138 @@ TEST(CliEndToEndTest, ScriptAndSnapshotPathsMayContainSpaces) {
     EXPECT_NE(result.output.find("TOTAL                                      25.00 USD         25.00 USD"),
               std::string::npos)
         << result.output;
+}
+
+// ---------------------------------------------------------------------
+// Data directories (--data-dir)
+// ---------------------------------------------------------------------
+
+namespace {
+
+class CliDataDirectoryTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        root_ = ledgercore::testsupport::makeUniqueTempDirectory("ledgercore_cli_datadir");
+        directory_ = (root_ / "ledger").generic_string();
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove_all(root_, ec);
+    }
+
+    // Runs script against the data directory, in --script mode.
+    RunResult run(const std::string& script) const {
+        const std::string scriptPath = (root_ / "script.txt").generic_string();
+        {
+            std::ofstream out(scriptPath);
+            out << script;
+        }
+        return runWithArguments("--data-dir \"" + directory_ + "\" --script \"" + scriptPath + "\"");
+    }
+
+    std::filesystem::path root_;
+    std::string directory_;
+};
+
+const std::string kAccounts = "account create-root --code 1000 --name Cash --type asset\n"
+                              "account create-root --code 3100 --name Retained --type equity\n"
+                              "account create-root --code 4000 --name Sales --type revenue\n";
+
+} // namespace
+
+TEST_F(CliDataDirectoryTest, EveryKindOfChangePersistsAcrossRuns) {
+    const RunResult made = run(kAccounts
+                               + "account create-child --parent 1000 --code 1010 --name Till\n"
+                                 "period create --start 2026-01-01 --end 2026-02-01\n"
+                                 "post --date 2026-01-05 --description \"First sale\" --debit 1010:12.50 --credit 4000:12.50\n"
+                                 "computed define --name Doubled --formula \"#4000 * 2\"\n"
+                                 "close --retained-earnings 3100 --as-of 2026-02-01\n"
+                                 "period close --start 2026-01-01 --end 2026-02-01\n");
+    ASSERT_EQ(made.exitCode, 0) << made.output;
+
+    const RunResult read = run("journal\ncomputed list\nperiod list\naccount list --tree\n");
+    ASSERT_EQ(read.exitCode, 0) << read.output;
+    EXPECT_NE(read.output.find("\"First sale\""), std::string::npos) << read.output;
+    EXPECT_NE(read.output.find("closing"), std::string::npos) << read.output;
+    EXPECT_NE(read.output.find("Doubled = #4000 * 2"), std::string::npos) << read.output;
+    EXPECT_NE(read.output.find("closed"), std::string::npos) << read.output;
+    EXPECT_NE(read.output.find("Till"), std::string::npos) << read.output;
+
+    // The closed period is still enforced.
+    const RunResult late =
+        run("post --date 2026-01-06 --description Late --debit 1010:1.00 --credit 4000:1.00\n");
+    EXPECT_EQ(late.exitCode, 2) << late.output;
+}
+
+TEST_F(CliDataDirectoryTest, TheOptionsMayComeInEitherOrder) {
+    const std::string scriptPath = (root_ / "script.txt").generic_string();
+    {
+        std::ofstream out(scriptPath);
+        out << kAccounts;
+    }
+    const RunResult result =
+        runWithArguments("--script \"" + scriptPath + "\" --data-dir \"" + directory_ + "\"");
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+    EXPECT_NE(run("account list\n").output.find("Sales"), std::string::npos);
+}
+
+TEST_F(CliDataDirectoryTest, ARejectedChangeIsReportedAndNotSaved) {
+    ASSERT_EQ(run(kAccounts).exitCode, 0);
+    const RunResult rejected =
+        run("post --date 2026-01-05 --description Unbalanced --debit 1000:2.00 --credit 4000:1.00\n");
+    EXPECT_EQ(rejected.exitCode, 2) << rejected.output;
+    EXPECT_NE(run("journal\n").output.find("0 entries"), std::string::npos);
+}
+
+TEST_F(CliDataDirectoryTest, CheckpointsRotateTheFilesAndLaterRunsRecover) {
+    const RunResult made =
+        run(kAccounts + "checkpoint\ncheckpoint\n"
+                        "post --date 2026-01-05 --description After --debit 1000:1.00 --credit 4000:1.00\n");
+    ASSERT_EQ(made.exitCode, 0) << made.output;
+    EXPECT_NE(made.output.find("checkpoint: snapshot of change 3 written, log restarted"), std::string::npos)
+        << made.output;
+    EXPECT_NE(made.output.find("checkpoint: no change since the last checkpoint (change 3)"), std::string::npos)
+        << made.output;
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(directory_) / "snapshot-00000000000000000003"));
+    EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(directory_) / "wal-00000000000000000004"));
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(directory_) / "wal-00000000000000000001"));
+
+    const RunResult read = run("journal\n");
+    EXPECT_NE(read.output.find("\"After\""), std::string::npos) << read.output;
+}
+
+TEST_F(CliDataDirectoryTest, LoadIsRefusedAndCheckpointNeedsADataDirectory) {
+    const RunResult load = run("load somewhere.snapshot\n");
+    EXPECT_EQ(load.exitCode, 1);
+    EXPECT_NE(load.output.find("'load' is not available with --data-dir"), std::string::npos) << load.output;
+
+    const RunResult checkpoint = runScript("checkpoint\n");
+    EXPECT_EQ(checkpoint.exitCode, 1);
+    EXPECT_NE(checkpoint.output.find("'checkpoint' needs a data directory"), std::string::npos) << checkpoint.output;
+}
+
+TEST_F(CliDataDirectoryTest, ADirectoryThatIsNotADataDirectoryIsRefusedUntouched) {
+    std::filesystem::create_directory(directory_);
+    {
+        std::ofstream out(std::filesystem::path(directory_) / "notes.txt");
+        out << "mine";
+    }
+    const RunResult result = run(kAccounts);
+    EXPECT_EQ(result.exitCode, 1);
+    EXPECT_NE(result.output.find("error: cannot open data directory:"), std::string::npos) << result.output;
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory_), std::filesystem::directory_iterator()), 1);
+}
+
+TEST_F(CliDataDirectoryTest, TheReplSaysWhereItsChangesGoAndWhatItRecovered) {
+    const RunResult fresh = runWithArguments("--data-dir \"" + directory_ + "\"", "exit\n");
+    EXPECT_EQ(fresh.exitCode, 0);
+    EXPECT_NE(fresh.output.find("every change is saved as it is made"), std::string::npos) << fresh.output;
+    EXPECT_NE(fresh.output.find("No changes yet."), std::string::npos) << fresh.output;
+
+    ASSERT_EQ(run(kAccounts).exitCode, 0);
+    const RunResult reopened = runWithArguments("--data-dir \"" + directory_ + "\"", "exit\n");
+    EXPECT_NE(reopened.output.find("Recovered change 3 (3 replayed from the log after the snapshot of change 0)."),
+              std::string::npos)
+        << reopened.output;
 }
