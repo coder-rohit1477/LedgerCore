@@ -50,6 +50,16 @@ public:
     explicit ClosingEntryLimitExceededException(const std::string& message) : LedgerException(message) {}
 };
 
+// Thrown by posting::commit() when a PreparedPosting cannot be applied as
+// prepared: the chart or the Ledger has changed since prepare() (its
+// revision() moved on), it was prepared against a different chart or
+// Ledger, or it was already committed (or moved from). Nothing is
+// changed; call prepare() again against the current state.
+class StalePreparedPostingException : public ledgercore::LedgerException {
+public:
+    explicit StalePreparedPostingException(const std::string& message) : LedgerException(message) {}
+};
+
 // Thrown by posting::addChildAccount() when the would-be parent already
 // has posting history in the Ledger: giving it a child would turn a
 // posted leaf into a group account, which can no longer be a posting

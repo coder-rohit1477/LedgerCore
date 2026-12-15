@@ -1,12 +1,17 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "ledgercore/domain/Account.h"
 #include "ledgercore/domain/AccountCode.h"
+#include "ledgercore/domain/AccountId.h"
 #include "ledgercore/domain/ChartOfAccounts.h"
 #include "ledgercore/domain/JournalEntry.h"
+#include "ledgercore/domain/Money.h"
 #include "ledgercore/ledger/Ledger.h"
 #include "ledgercore/ledger/PostingId.h"
 
@@ -16,25 +21,99 @@ namespace ledgercore::posting {
 // monthly closes for 83 years. Validating a closing entry replays the
 // Ledger's history, so without a bound a snapshot made of many small valid
 // closing entries would cost O(closings x history) to load; with it, the
-// worst case is at most this many history scans. post() rejects the next
+// worst case is at most this many history scans. prepare() rejects the next
 // closing entry once the Ledger holds this many
 // (ClosingEntryLimitExceededException), live or during load.
 inline constexpr std::size_t kMaxClosingEntries = 1000;
 
+// A JournalEntry that prepare() has fully validated against one chart and
+// Ledger, with every affected account's new balance already computed:
+// everything commit() needs to apply it without any check that can fail
+// for a business reason.
+//
+// It is tied to the exact state it was validated against. commit() applies
+// it only to the same chart and Ledger, and only if neither has changed
+// since (by revision()); otherwise StalePreparedPostingException. That
+// matters because a change in between can invalidate the validation: a
+// target leaf that gains a child is now a group, a newly closed period may
+// contain the entry's date, and any other posting changes the balances
+// computed here.
+//
+// Move-only and single-use: committing it, or moving from it, leaves it
+// unable to commit again. It refers to its chart and Ledger only by
+// identity, so it never reads either after they are destroyed.
+class PreparedPosting {
+public:
+    PreparedPosting(const PreparedPosting&) = delete;
+    PreparedPosting& operator=(const PreparedPosting&) = delete;
+    PreparedPosting& operator=(PreparedPosting&&) = delete;
+
+    PreparedPosting(PreparedPosting&& other) noexcept
+        : entry_(std::move(other.entry_)),
+          newBalances_(std::move(other.newBalances_)),
+          chart_(std::exchange(other.chart_, nullptr)),
+          chartRevision_(other.chartRevision_),
+          ledger_(std::exchange(other.ledger_, nullptr)),
+          ledgerRevision_(other.ledgerRevision_) {}
+
+    ~PreparedPosting() = default;
+
+    // The validated entry that commit() will post: what a write-ahead log
+    // records before committing. Unspecified once committed or moved from.
+    const domain::JournalEntry& entry() const noexcept { return entry_; }
+
+private:
+    friend PreparedPosting prepare(const domain::JournalEntry& entry,
+                                   const domain::ChartOfAccounts& chart,
+                                   const ledger::Ledger& ledger);
+    friend ledger::PostingId commit(PreparedPosting&& prepared,
+                                    const domain::ChartOfAccounts& chart,
+                                    ledger::Ledger& ledger);
+
+    PreparedPosting(domain::JournalEntry entry,
+                    std::vector<std::pair<domain::AccountId, domain::Money>> newBalances,
+                    const domain::ChartOfAccounts& chart,
+                    const ledger::Ledger& ledger)
+        : entry_(std::move(entry)),
+          newBalances_(std::move(newBalances)),
+          chart_(&chart),
+          chartRevision_(chart.revision()),
+          ledger_(&ledger),
+          ledgerRevision_(ledger.revision()) {}
+
+    domain::JournalEntry entry_;
+    std::vector<std::pair<domain::AccountId, domain::Money>> newBalances_;
+    // Compared by address only, never dereferenced; nullptr once committed
+    // or moved from.
+    const domain::ChartOfAccounts* chart_;
+    std::uint64_t chartRevision_;
+    const ledger::Ledger* ledger_;
+    std::uint64_t ledgerRevision_;
+};
+
 // The Posting Engine: the only component aware of both JournalEntry and
 // ChartOfAccounts. Applies a validated, balanced JournalEntry to a
-// specific ChartOfAccounts, recording the effect in a Ledger.
+// specific ChartOfAccounts, recording the effect in a Ledger, in two
+// steps that callers may also run separately:
 //
-// post() never mutates entry, any Account, or chart -- the only thing it
-// mutates is ledger, and only through Ledger's controlled commit path.
+//   prepare()  every check that can reject the entry; changes nothing
+//   commit()   applies a PreparedPosting; cannot fail for a business reason
 //
-// Sequence: validate (entry currency matches ledger currency; entry date
-// is not inside a Closed accounting period of ledger, else
-// ClosedPeriodPostingException; every line's account exists and is a
-// leaf) with no Ledger mutation, then
-// compute every affected account's new balance into a local temporary
-// (aggregating duplicate AccountId lines first, via domain::signedEffect()),
-// then commit -- so a JournalEntry is never partially posted.
+// Between them a caller can do work that must happen only for an entry
+// that will certainly post, and before it is visible -- such as appending
+// it to a write-ahead log. post() is prepare() then commit().
+//
+// Neither step mutates entry, any Account, or chart -- the only thing
+// commit() mutates is ledger, and only through Ledger's controlled commit
+// path.
+//
+// prepare(), in sequence: validate (entry currency matches ledger
+// currency; entry date is not inside a Closed accounting period of
+// ledger, else ClosedPeriodPostingException; every line's account exists
+// and is a leaf), then compute every affected account's new balance
+// (aggregating duplicate AccountId lines first, via domain::signedEffect())
+// -- so a Money overflow is also caught before anything is applied, and a
+// JournalEntry is never partially posted.
 //
 // A JournalEntryKind::Closing entry is excluded from income statements, so
 // it is additionally validated, before any mutation, to be exactly a
@@ -53,6 +132,24 @@ inline constexpr std::size_t kMaxClosingEntries = 1000;
 // These leave no freedom beyond the choice of Equity account, so a
 // Closing entry -- posted live or replayed from a snapshot -- is always
 // one closing::closeTemporaryAccounts() could have produced.
+//
+// prepare() throws exactly the exceptions documented above, changing
+// nothing; the returned PreparedPosting holds its own copy of entry.
+PreparedPosting prepare(const domain::JournalEntry& entry,
+                        const domain::ChartOfAccounts& chart,
+                        const ledger::Ledger& ledger);
+
+// Applies prepared to ledger and returns its PostingId. Throws
+// StalePreparedPostingException, changing nothing, if prepared was made
+// for a different chart or Ledger, either has changed since (revision()),
+// or prepared was already committed or moved from. Otherwise the only
+// possible failure is std::bad_alloc, with the strong guarantee: ledger is
+// unchanged and prepared is left intact, so the same commit can be retried.
+ledger::PostingId commit(PreparedPosting&& prepared,
+                         const domain::ChartOfAccounts& chart,
+                         ledger::Ledger& ledger);
+
+// commit(prepare(entry, chart, ledger), chart, ledger).
 ledger::PostingId post(const domain::JournalEntry& entry,
                         const domain::ChartOfAccounts& chart,
                         ledger::Ledger& ledger);

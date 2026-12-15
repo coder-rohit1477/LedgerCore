@@ -28,14 +28,15 @@ namespace ledgercore::ledger {
 class Ledger;
 } // namespace ledgercore::ledger
 
-// Forward declaration of PostingEngine's entry point, needed so Ledger can
-// grant it (and only it) write access below. Declaring it here does not
-// make ledger depend on posting: no posting header is included, and the
-// ledger library does not link against the posting library.
+// Forward declaration of the Posting Engine's commit step, needed so
+// Ledger can grant it (and only it) write access below. Declaring it here
+// does not make ledger depend on posting: no posting header is included,
+// and the ledger library does not link against the posting library.
 namespace ledgercore::posting {
-ledgercore::ledger::PostingId post(const ledgercore::domain::JournalEntry& entry,
-                                    const ledgercore::domain::ChartOfAccounts& chart,
-                                    ledgercore::ledger::Ledger& ledger);
+class PreparedPosting;
+ledgercore::ledger::PostingId commit(PreparedPosting&& prepared,
+                                      const ledgercore::domain::ChartOfAccounts& chart,
+                                      ledgercore::ledger::Ledger& ledger);
 } // namespace ledgercore::posting
 
 namespace ledgercore::ledger {
@@ -50,7 +51,8 @@ namespace ledgercore::ledger {
 // posting::post()).
 //
 // The only way to change a Ledger's balances or history is
-// posting::post(), granted access via the friend declaration below --
+// posting::commit() (which posting::post() calls), granted access via the
+// friend declaration below --
 // mirroring how only ChartOfAccounts may construct or attach an Account.
 // This single choke point is what guarantees balances_ and postedEntries_
 // can never drift out of sync. The Ledger also owns its accounting
@@ -111,19 +113,28 @@ public:
     // pointer is invalidated by the next defineAccountingPeriod().
     const AccountingPeriod* closedPeriodContaining(std::chrono::system_clock::time_point date) const noexcept;
 
+    // Increases by exactly 1 on every successful change -- a posting, or an
+    // accounting period defined or closed -- and never on a failed one.
+    // Lets a caller detect, in O(1), that the Ledger changed since it last
+    // looked: posting::commit() uses it to refuse a PreparedPosting whose
+    // computed balances or period checks may no longer hold.
+    std::uint64_t revision() const noexcept { return revision_; }
+
 private:
-    friend PostingId posting::post(const domain::JournalEntry& entry,
-                                    const domain::ChartOfAccounts& chart,
-                                    Ledger& ledger);
+    friend PostingId posting::commit(posting::PreparedPosting&& prepared,
+                                     const domain::ChartOfAccounts& chart,
+                                     Ledger& ledger);
 
     // Applies already-computed, already-checked new balances and records
     // exactly one PostedJournalEntry. By the time this runs, every
     // business-rule check (account existence, posting target, currency
     // match, Money overflow, periods, closing rules) has already succeeded
-    // in posting::post(), so nothing here can fail for a business reason;
-    // against allocation failure it gives the strong guarantee (see
-    // Ledger.cpp).
-    PostingId commit(domain::JournalEntry entry, std::vector<std::pair<domain::AccountId, domain::Money>> newBalances);
+    // in posting::prepare(), so nothing here can fail for a business
+    // reason. Against allocation failure it gives the strong guarantee,
+    // and entry and newBalances are moved from only once nothing can fail:
+    // if this throws, both are left intact, so the caller can retry.
+    PostingId commit(domain::JournalEntry&& entry,
+                     std::vector<std::pair<domain::AccountId, domain::Money>>&& newBalances);
 
     domain::Currency currency_;
     std::unordered_map<std::uint64_t, domain::Money> balances_;
@@ -131,6 +142,7 @@ private:
     std::vector<AccountingPeriod> accountingPeriods_;
     std::uint64_t nextPostingId_ = 1;
     std::size_t closingEntryCount_ = 0;
+    std::uint64_t revision_ = 0;
 };
 
 } // namespace ledgercore::ledger
