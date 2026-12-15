@@ -27,6 +27,19 @@ else()
     )
 endif()
 
+# Off by default, so a newer compiler that adds a warning never breaks
+# someone building LedgerCore from source; CI turns it on to enforce the
+# zero-warning policy. Applies only to project targets, never to
+# GoogleTest or to consumers of the installed package.
+option(LEDGERCORE_WARNINGS_AS_ERRORS "Treat compiler warnings in LedgerCore's own targets as errors" OFF)
+if (LEDGERCORE_WARNINGS_AS_ERRORS)
+    if (MSVC)
+        target_compile_options(ledgercore_warnings INTERFACE /WX)
+    else()
+        target_compile_options(ledgercore_warnings INTERFACE -Werror)
+    endif()
+endif()
+
 # Applies the same warning policy to an installable library as PRIVATE
 # compile options. Those libraries do not link ledgercore_warnings: CMake
 # records a static library's private link dependencies in its exported link
