@@ -127,7 +127,7 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - Closing entries are written as `CLOSING` records (same layout as `ENTRY`) under a `v2` header; a snapshot without closing entries is still written byte-for-byte as `v1`
 - Accounting periods are written as `PERIOD <start-ns> <end-ns> OPEN|CLOSED` records under a `v3` header, after every journal entry; all three versions load
 - All-or-nothing load: a malformed or invalid file throws and never yields a partial session
-- Atomic save: temporary file, flush, close, then rename over the target
+- Atomic, durable save: write a temporary file, flush it to stable storage (`fsync`; `F_FULLFSYNC` on macOS; `FlushFileBuffers` on Windows), rename it over the target, then sync the directory so the rename survives power loss too
 - Supported journal-entry dates: `[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)`; out-of-range dates are rejected on save, on load, and by the CLI, never clamped
 - Timestamps are stored in nanoseconds and loaded exactly or not at all: a timestamp finer than the loading platform's clock (microseconds on macOS, 100 ns with MSVC, nanoseconds on Linux) is rejected rather than rounded, since rounding could move an entry or period bound across a day, period, or as-of boundary. Microsecond-aligned timestamps — including every CLI date and closing entry — load on every supported platform
 
