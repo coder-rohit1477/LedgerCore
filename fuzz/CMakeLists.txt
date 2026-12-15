@@ -22,3 +22,7 @@ target_include_directories(ledgercore_snapshot_fuzzer PRIVATE ${PROJECT_SOURCE_D
 ledgercore_add_fuzzer(formula FormulaFuzzer.cpp ledgercore_computed ledgercore_posting)
 
 ledgercore_add_fuzzer(cli CliFuzzer.cpp ledgercore_cli_logic)
+
+ledgercore_add_fuzzer(wal WalFuzzer.cpp ledgercore_persistence)
+# WalFormat.h is a persistence-internal (not installed) header.
+target_include_directories(ledgercore_wal_fuzzer PRIVATE ${PROJECT_SOURCE_DIR}/src/persistence/src)

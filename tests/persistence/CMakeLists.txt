@@ -8,9 +8,10 @@ add_executable(ledgercore_persistence_tests
     DurableFileTest.cpp
     SessionStoreTest.cpp
     TimestampConversionTest.cpp
+    WalFormatTest.cpp
 )
 
-# TimestampConversionTest and DurableFileTest exercise persistence-internal
+# TimestampConversionTest, DurableFileTest, and WalFormatTest exercise persistence-internal
 # headers (src/persistence/src/), which are not installed.
 target_include_directories(ledgercore_persistence_tests
     PRIVATE

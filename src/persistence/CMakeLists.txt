@@ -1,6 +1,7 @@
 add_library(ledgercore_persistence STATIC
     src/DurableFile.cpp
     src/SessionStore.cpp
+    src/WalFormat.cpp
 )
 
 target_include_directories(ledgercore_persistence

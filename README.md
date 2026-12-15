@@ -26,7 +26,7 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Exception safety.** Posting, closing, adding accounts, and defining computed accounts are all-or-nothing. A dedicated test binary replaces the global allocator and re-runs each operation with every one of its allocations failing in turn, checking that no observable state changed.
 - **Persistence through the front door.** Loading a snapshot rebuilds the session by replaying every journal entry through `posting::post`, so a hand-edited file is held to exactly the rules live callers are; a failed load never yields a partial session.
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 786 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus an `strace` check that every save syncs the file, renames it, then syncs the directory; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 809 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus an `strace` check that every save syncs the file, renames it, then syncs the directory; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
@@ -360,7 +360,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**786 tests**, all passing: 784 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**809 tests**, all passing: 807 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
@@ -390,7 +390,7 @@ The suite mixes unit, integration, and property-style tests, targeted at the inv
 - reporting equations (Balance Sheet / Income Statement identities hold after randomized posting sequences)
 - accounting periods (overlap rules, one-way lifecycle, `[start, end)` lock boundaries, atomic rejection of backdated postings, report invariance under locking, v3 final-state persistence and hand-edited period records)
 - exception safety: every mutating engine operation (posting, closing, adding accounts, defining computed accounts) re-run with each of its allocations failing in turn, checking that nothing observable changed
-- adversarial input: deep charts, deep formulas and dependency chains at and beyond every limit, and seeded fuzz-smoke tests that corrupt valid snapshots and feed random text to the formula and CLI parsers (no crash, only LedgerCore errors — under ASan/UBSan in CI); beyond the test suite, coverage-guided libFuzzer targets for the same three boundaries ([Fuzzing](#fuzzing))
+- adversarial input: deep charts, deep formulas and dependency chains at and beyond every limit, and seeded fuzz-smoke tests that corrupt valid snapshots and feed random text to the formula and CLI parsers (no crash, only LedgerCore errors — under ASan/UBSan in CI); beyond the test suite, coverage-guided libFuzzer targets for the same three boundaries plus the write-ahead log decoder ([Fuzzing](#fuzzing))
 - journal history queries (each filter and their combination, `[start, end)` boundaries, posting-order determinism, same-date ordering, exact Money/currency, read-only behaviour, identical results across save/load for v1/v2/v3)
 - closing entries (sign correctness for every account type, net income/loss, contra balances, invalid targets, atomic failure, repeated and multi-year closing, report consistency before and after closing)
 - persistence round trips (save → load → save is byte-identical), corruption and version handling, failed-load isolation, date-range boundaries, exact-or-rejected timestamp loading for every clock tick size (nanosecond, 100 ns, microsecond), including pre-1970 instants
@@ -508,13 +508,14 @@ find src -name '*.cpp' | xargs clang-tidy -p build-tidy --quiet
 
 ### Fuzzing
 
-Three coverage-guided [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in [`fuzz/`](fuzz) cover the inputs LedgerCore accepts from outside:
+Four coverage-guided [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets in [`fuzz/`](fuzz) cover the inputs LedgerCore accepts from outside:
 
 | Target | Input | Checked for every input |
 |---|---|---|
 | `ledgercore_snapshot_fuzzer` | bytes read as a snapshot, in memory | a documented exception or a session; same outcome twice; an accepted snapshot saves, reloads, and saves again byte-identically |
 | `ledgercore_formula_fuzzer` | a formula, parsed and evaluated against fixed books, directly and as a computed account | a value or a LedgerCore exception; same outcome twice |
 | `ledgercore_cli_fuzzer` | a script run through the CLI's command layer on a fresh session (`save`/`load` lines skipped, no shell, no files) | every failure handled by the command layer (never the CLI's "internal error"); identical transcript twice |
+| `ledgercore_wal_fuzzer` | bytes decoded as a write-ahead log, in memory | `WalCorruptionException` or decoded records; same outcome twice; the accepted records re-encode to exactly the valid prefix, which decodes to the same records |
 
 Fuzzing is opt-in and needs Clang with the libFuzzer runtime (on Ubuntu: `clang` and `libclang-rt-<version>-dev`; Apple's Clang does not ship it). `LEDGERCORE_BUILD_FUZZERS=ON` instruments the whole build directory with libFuzzer coverage plus ASan and UBSan, so use a separate build directory; normal builds are unaffected, and the fuzz targets are never installed or packaged:
 
@@ -525,7 +526,7 @@ ctest --test-dir build-fuzz                           # replays every seed once
 
 mkdir -p fuzz-work && cp fuzz/corpus/snapshot/* fuzz-work/
 build-fuzz/fuzz/ledgercore_snapshot_fuzzer -max_total_time=300 -timeout=5 \
-    -dict=fuzz/dictionaries/snapshot.dict fuzz-work   # likewise: formula, cli
+    -dict=fuzz/dictionaries/snapshot.dict fuzz-work   # likewise: formula, cli, wal
 ```
 
 Seed corpora live in `fuzz/corpus/<target>/` and token dictionaries in `fuzz/dictionaries/<target>.dict`; fuzz in a scratch directory so the committed seeds stay small. A failing input is written to `crash-<hash>` (or `timeout-`, `oom-`); replay it with `build-fuzz/fuzz/ledgercore_<target>_fuzzer crash-<hash>`, fix the defect, and add a minimized copy (`-minimize_crash=1`) to the target's seed corpus so CTest replays it from then on.
@@ -691,7 +692,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, snapshot persistence, and the `ledgercore` CLI.
 
-- 786 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 809 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 
