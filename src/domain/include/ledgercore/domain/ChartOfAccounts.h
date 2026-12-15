@@ -84,6 +84,19 @@ public:
 
     Account& addRootAccount(AccountCode code, std::string name, AccountType type);
 
+    // Throws exactly what addRootAccount(code, name, type) would, and
+    // changes nothing: once it returns, that call can fail only for lack
+    // of memory. For callers that must act between validating a change
+    // and making it (e.g. record it in a write-ahead log first).
+    // addRootAccount() runs this same check, so the two cannot disagree.
+    void checkCanAddRootAccount(const AccountCode& code, const std::string& name) const;
+
+    // The chart-level rules of adding a child (parent belongs to this
+    // chart, unique code, depth limit, non-empty name), checked as
+    // checkCanAddRootAccount() checks a root. The posting-history rule is
+    // posting::checkCanAddChildAccount()'s, which calls this.
+    void checkCanAddChildAccount(const Account& parent, const AccountCode& code, const std::string& name) const;
+
     Account* findByCode(const AccountCode& code);
     const Account* findByCode(const AccountCode& code) const;
 

@@ -39,7 +39,7 @@ bool sameBounds(const domain::Period& lhs, const domain::Period& rhs) noexcept {
 
 } // namespace
 
-void Ledger::defineAccountingPeriod(const domain::Period& period) {
+void Ledger::checkCanDefineAccountingPeriod(const domain::Period& period) const {
     for (const AccountingPeriod& existing : accountingPeriods_) {
         const domain::Period& other = existing.period();
         if (period.start() < other.end() && other.start() < period.end()) {
@@ -47,6 +47,23 @@ void Ledger::defineAccountingPeriod(const domain::Period& period) {
                                                    + " overlaps existing accounting period " + describe(other));
         }
     }
+}
+
+void Ledger::checkCanCloseAccountingPeriod(const domain::Period& period) const {
+    for (const AccountingPeriod& existing : accountingPeriods_) {
+        if (sameBounds(existing.period(), period)) {
+            if (existing.isClosed()) {
+                throw AccountingPeriodAlreadyClosedException("Accounting period " + describe(period)
+                                                             + " is already closed");
+            }
+            return;
+        }
+    }
+    throw UnknownAccountingPeriodException("No accounting period is defined as " + describe(period));
+}
+
+void Ledger::defineAccountingPeriod(const domain::Period& period) {
+    checkCanDefineAccountingPeriod(period);
     const auto position = std::upper_bound(
         accountingPeriods_.begin(), accountingPeriods_.end(), period.start(),
         [](std::chrono::system_clock::time_point start, const AccountingPeriod& candidate) {
@@ -57,18 +74,14 @@ void Ledger::defineAccountingPeriod(const domain::Period& period) {
 }
 
 void Ledger::closeAccountingPeriod(const domain::Period& period) {
+    checkCanCloseAccountingPeriod(period);
     for (AccountingPeriod& existing : accountingPeriods_) {
         if (sameBounds(existing.period(), period)) {
-            if (existing.isClosed()) {
-                throw AccountingPeriodAlreadyClosedException("Accounting period " + describe(period)
-                                                             + " is already closed");
-            }
             existing.state_ = AccountingPeriodState::Closed;
             ++revision_;
             return;
         }
     }
-    throw UnknownAccountingPeriodException("No accounting period is defined as " + describe(period));
 }
 
 const AccountingPeriod* Ledger::closedPeriodContaining(std::chrono::system_clock::time_point date) const noexcept {

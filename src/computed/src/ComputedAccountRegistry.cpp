@@ -132,12 +132,24 @@ private:
 
 } // namespace
 
+void ComputedAccountRegistry::ensureNotDefined(const formula::ComputedAccountName& name) const {
+    if (definitionsByName_.find(name.value()) != definitionsByName_.end()) {
+        throw ComputedAccountAlreadyDefinedException("Computed account already defined: " + name.value());
+    }
+}
+
+void ComputedAccountRegistry::checkCanDefine(const formula::ComputedAccountName& name,
+                                             const std::string& formulaSource) const {
+    ensureNotDefined(name);
+    // Exactly the parsing define() does, through the same constructor.
+    const ComputedAccountDefinition parsed(name, formulaSource);
+    static_cast<void>(parsed);
+}
+
 const ComputedAccountDefinition& ComputedAccountRegistry::define(formula::ComputedAccountName name,
                                                                    std::string formulaSource) {
+    ensureNotDefined(name);
     const std::string key = name.value();
-    if (definitionsByName_.find(key) != definitionsByName_.end()) {
-        throw ComputedAccountAlreadyDefinedException("Computed account already defined: " + key);
-    }
 
     // Every allocation happens before the first visible change, and the
     // final append cannot throw (capacity reserved, string moved), so a

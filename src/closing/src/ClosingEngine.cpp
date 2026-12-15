@@ -40,9 +40,9 @@ bool isTemporary(domain::AccountType type) noexcept {
 
 } // namespace
 
-ClosingResult closeTemporaryAccounts(const domain::ChartOfAccounts& chart, ledger::Ledger& ledger,
-                                     domain::AccountId retainedEarnings, std::chrono::system_clock::time_point cutoff,
-                                     std::string description) {
+ClosingPlan planClosing(const domain::ChartOfAccounts& chart, const ledger::Ledger& ledger,
+                        domain::AccountId retainedEarnings, std::chrono::system_clock::time_point cutoff,
+                        std::string description) {
     ensureValidRetainedEarnings(chart, retainedEarnings);
 
     // Balances to close come from the existing as-of projection, already
@@ -91,10 +91,16 @@ ClosingResult closeTemporaryAccounts(const domain::ChartOfAccounts& chart, ledge
     }
     const std::chrono::system_clock::time_point closingDate = cutoff - domain::kClosingCutoffOffset;
 
-    const domain::JournalEntry entry =
-        domain::JournalEntry::createClosing(closingDate, std::move(description), std::move(lines));
-    const ledger::PostingId postingId = posting::post(entry, chart, ledger);
-    return ClosingResult{postingId, netIncome};
+    return ClosingPlan{domain::JournalEntry::createClosing(closingDate, std::move(description), std::move(lines)),
+                       netIncome};
+}
+
+ClosingResult closeTemporaryAccounts(const domain::ChartOfAccounts& chart, ledger::Ledger& ledger,
+                                     domain::AccountId retainedEarnings, std::chrono::system_clock::time_point cutoff,
+                                     std::string description) {
+    const ClosingPlan plan = planClosing(chart, ledger, retainedEarnings, cutoff, std::move(description));
+    const ledger::PostingId postingId = posting::post(plan.entry, chart, ledger);
+    return ClosingResult{postingId, plan.netIncome};
 }
 
 } // namespace ledgercore::closing

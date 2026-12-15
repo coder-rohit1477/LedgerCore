@@ -7,8 +7,26 @@
 
 namespace ledgercore::domain {
 
-Account& ChartOfAccounts::addRootAccount(AccountCode code, std::string name, AccountType type) {
+void ChartOfAccounts::checkCanAddRootAccount(const AccountCode& code, const std::string& name) const {
     ensureCodeIsUnique(code);
+    Account::ensureValidName(name);
+}
+
+void ChartOfAccounts::checkCanAddChildAccount(const Account& parent, const AccountCode& code,
+                                              const std::string& name) const {
+    ensureBelongsToThisChart(parent);
+    ensureCodeIsUnique(code);
+    if (parent.depth_ >= kMaxDepth) {
+        throw ChartDepthExceededException("Cannot add a child to account " + parent.code().value()
+                                          + ": the account tree may be at most " + std::to_string(kMaxDepth)
+                                          + " levels deep");
+    }
+    Account::ensureValidName(name);
+}
+
+Account& ChartOfAccounts::addRootAccount(AccountCode code, std::string name, AccountType type) {
+    // Before nextAccountId(), so a rejected account does not use up an id.
+    checkCanAddRootAccount(code, name);
 
     const AccountId id = nextAccountId();
     auto account = std::unique_ptr<Account>(new Account(id, std::move(code), std::move(name), type, nullptr));
@@ -50,13 +68,7 @@ ChartOfAccounts::~ChartOfAccounts() {
 }
 
 Account& ChartOfAccounts::addChildAccount(Account& parent, AccountCode code, std::string name) {
-    ensureBelongsToThisChart(parent);
-    ensureCodeIsUnique(code);
-    if (parent.depth_ >= kMaxDepth) {
-        throw ChartDepthExceededException("Cannot add a child to account " + parent.code().value()
-                                          + ": the account tree may be at most " + std::to_string(kMaxDepth)
-                                          + " levels deep");
-    }
+    checkCanAddChildAccount(parent, code, name);
 
     const AccountId id = nextAccountId();
     Account* child = parent.addChild(id, std::move(code), std::move(name));

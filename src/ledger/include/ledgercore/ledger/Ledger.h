@@ -106,6 +106,15 @@ public:
     // it is already closed. There is no reopen.
     void closeAccountingPeriod(const domain::Period& period);
 
+    // Throw exactly what defineAccountingPeriod(period) /
+    // closeAccountingPeriod(period) would, and change nothing: once one
+    // returns, that call can fail only for lack of memory. For callers
+    // that must act between validating a change and making it (e.g.
+    // record it in a write-ahead log first). The two operations run these
+    // same checks.
+    void checkCanDefineAccountingPeriod(const domain::Period& period) const;
+    void checkCanCloseAccountingPeriod(const domain::Period& period) const;
+
     // Every defined period, ordered by ascending start (deterministic).
     const std::vector<AccountingPeriod>& accountingPeriods() const noexcept { return accountingPeriods_; }
 
