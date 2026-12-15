@@ -18,7 +18,7 @@ public:
     explicit CliUsageError(const std::string& message) : std::runtime_error(message) {}
 };
 
-// The nine top-level verbs, plus their subcommands where they have more
+// The ten top-level verbs, plus their subcommands where they have more
 // than one, plus the REPL/script "exit" pseudo-command.
 enum class CommandKind {
     AccountCreateRoot,
@@ -40,6 +40,7 @@ enum class CommandKind {
     PeriodClose,
     PeriodList,
     Journal,
+    Checkpoint,
     Exit
 };
 

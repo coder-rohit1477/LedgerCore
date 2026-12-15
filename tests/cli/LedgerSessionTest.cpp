@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <stdexcept>
 #include <fstream>
 #include <string>
 #include <system_error>
@@ -24,6 +25,8 @@
 #include "ledgercore/domain/JournalEntryLine.h"
 #include "ledgercore/domain/Money.h"
 #include "ledgercore/formula/ComputedAccountName.h"
+#include "ledgercore/domain/DomainExceptions.h"
+#include "ledgercore/persistence/DataDirectory.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/persistence/SessionStore.h"
 #include "ledgercore/posting/PostingEngine.h"
@@ -75,8 +78,8 @@ std::chrono::system_clock::time_point testDate() {
 
 TEST(LedgerSessionTest, SuccessfulLoadReplacesEntireSessionState) {
     LedgerSession session(Currency("USD"));
-    session.chart().addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
-    session.chart().addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue);
+    session.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+    session.addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue);
 
     const ScopedTempFile file(uniqueTempPath("success"));
 
@@ -102,14 +105,13 @@ TEST(LedgerSessionTest, SuccessfulLoadReplacesEntireSessionState) {
 
 TEST(LedgerSessionTest, FailedLoadFromMissingFileLeavesSessionUnchanged) {
     LedgerSession session(Currency("USD"));
-    session.chart().addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
-    session.chart().addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue);
-    post(JournalEntry::create(testDate(), "seed",
-                               {JournalEntryLine::debit(session.chart().findByCode(AccountCode("1000"))->id(),
-                                                         Money::fromMajorUnits(100, 0, Currency("USD"))),
-                                JournalEntryLine::credit(session.chart().findByCode(AccountCode("4000"))->id(),
-                                                          Money::fromMajorUnits(100, 0, Currency("USD")))}),
-         session.chart(), session.ledger());
+    session.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+    session.addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue);
+    session.post(JournalEntry::create(testDate(), "seed",
+                                      {JournalEntryLine::debit(session.chart().findByCode(AccountCode("1000"))->id(),
+                                                                Money::fromMajorUnits(100, 0, Currency("USD"))),
+                                       JournalEntryLine::credit(session.chart().findByCode(AccountCode("4000"))->id(),
+                                                                 Money::fromMajorUnits(100, 0, Currency("USD")))}));
 
     EXPECT_THROW(ledgercore::persistence::load(uniqueTempPath("does_not_exist")), PersistenceException);
 
@@ -124,7 +126,7 @@ TEST(LedgerSessionTest, FailedLoadFromMissingFileLeavesSessionUnchanged) {
 
 TEST(LedgerSessionTest, FailedLoadFromMalformedFileLeavesSessionUnchanged) {
     LedgerSession session(Currency("USD"));
-    session.chart().addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+    session.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
 
     const ScopedTempFile file(uniqueTempPath("malformed"));
     {
@@ -154,4 +156,43 @@ TEST(LedgerSessionTest, CurrencyReflectsCurrentLedgerAfterReload) {
     session.replaceState(std::move(loaded));
 
     EXPECT_EQ(session.currency(), Currency("EUR"));
+}
+
+TEST(LedgerSessionTest, AParentFromAnotherChartIsRejectedAndNothingChanges) {
+    LedgerSession session(Currency("USD"));
+    session.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+    LedgerSession other(Currency("USD"));
+    const auto& foreign = other.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+    const std::uint64_t revision = session.chart().revision();
+
+    EXPECT_THROW(session.addChildAccount(foreign, AccountCode("1010"), "Till"),
+                 ledgercore::domain::ForeignAccountException);
+    EXPECT_EQ(session.chart().revision(), revision);
+    EXPECT_EQ(other.chart().revision(), 1u);
+}
+
+TEST(LedgerSessionTest, ADurableSessionMakesChangesThroughItsDataDirectoryOnly) {
+    const std::filesystem::path root = ledgercore::testsupport::makeUniqueTempDirectory("ledgercore_session_datadir");
+    {
+        LedgerSession session(ledgercore::persistence::DataDirectory::open(root / "ledger", Currency("USD")));
+        ASSERT_NE(session.dataDirectory(), nullptr);
+        session.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+        EXPECT_EQ(session.dataDirectory()->lastChange(), 1u);
+
+        // load would swap in state the data directory never logged.
+        ledgercore::persistence::LoadedSession loaded{
+            std::make_unique<ledgercore::domain::ChartOfAccounts>(),
+            std::make_unique<ledgercore::ledger::Ledger>(Currency("EUR")),
+            std::make_unique<ledgercore::computed::ComputedAccountRegistry>()};
+        EXPECT_THROW(session.replaceState(std::move(loaded)), std::logic_error);
+        EXPECT_EQ(session.currency(), Currency("USD"));
+        EXPECT_NE(session.chart().findByCode(AccountCode("1000")), nullptr);
+    }
+    {
+        LedgerSession reopened(ledgercore::persistence::DataDirectory::open(root / "ledger", Currency("EUR")));
+        EXPECT_NE(reopened.chart().findByCode(AccountCode("1000")), nullptr);
+        EXPECT_EQ(reopened.currency(), Currency("USD"));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }

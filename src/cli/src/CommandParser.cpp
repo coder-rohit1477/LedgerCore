@@ -477,6 +477,14 @@ std::optional<ParsedCommand> parseLine(const std::string& line) {
     if (verb == "journal") {
         return parseJournal(tokens);
     }
+    if (verb == "checkpoint") {
+        if (tokens.size() != 1) {
+            throw CliUsageError("'checkpoint' takes no arguments");
+        }
+        ParsedCommand pc;
+        pc.kind = CommandKind::Checkpoint;
+        return pc;
+    }
 
     throw CliUsageError("unknown command: '" + verb + "'");
 }

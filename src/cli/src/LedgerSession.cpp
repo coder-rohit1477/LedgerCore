@@ -1,7 +1,10 @@
 #include "LedgerSession.h"
 
 #include <memory>
+#include <stdexcept>
 #include <utility>
+
+#include "ledgercore/posting/PostingEngine.h"
 
 namespace ledgercore::cli {
 
@@ -10,7 +13,82 @@ LedgerSession::LedgerSession(domain::Currency currency)
       ledger_(std::make_unique<ledger::Ledger>(std::move(currency))),
       computedAccounts_(std::make_unique<computed::ComputedAccountRegistry>()) {}
 
-void LedgerSession::replaceState(persistence::LoadedSession loaded) noexcept {
+LedgerSession::LedgerSession(std::unique_ptr<persistence::DataDirectory> directory)
+    : directory_(std::move(directory)) {}
+
+LedgerSession::~LedgerSession() = default;
+
+const domain::ChartOfAccounts& LedgerSession::chart() const noexcept {
+    return directory_ ? directory_->chart() : *chart_;
+}
+
+const ledger::Ledger& LedgerSession::ledger() const noexcept {
+    return directory_ ? directory_->ledger() : *ledger_;
+}
+
+const computed::ComputedAccountRegistry& LedgerSession::computedAccounts() const noexcept {
+    return directory_ ? directory_->computedAccounts() : *computedAccounts_;
+}
+
+const domain::Account& LedgerSession::addRootAccount(domain::AccountCode code, std::string name,
+                                                     domain::AccountType type) {
+    if (directory_) {
+        return directory_->addRootAccount(std::move(code), std::move(name), type);
+    }
+    return chart_->addRootAccount(std::move(code), std::move(name), type);
+}
+
+const domain::Account& LedgerSession::addChildAccount(const domain::Account& parent, domain::AccountCode code,
+                                                      std::string name) {
+    if (directory_) {
+        return directory_->addChildAccount(parent, std::move(code), std::move(name));
+    }
+    // posting::addChildAccount() needs the chart's own, mutable Account.
+    // A parent that is not this chart's is rejected by the check
+    // (ForeignAccountException), exactly as addChildAccount() would.
+    domain::Account* owned = chart_->findByCode(parent.code());
+    if (owned != &parent) {
+        posting::checkCanAddChildAccount(*chart_, *ledger_, parent, code, name);
+        throw std::logic_error("posting::checkCanAddChildAccount() accepted a parent from another chart");
+    }
+    return posting::addChildAccount(*chart_, *ledger_, *owned, std::move(code), std::move(name));
+}
+
+ledger::PostingId LedgerSession::post(const domain::JournalEntry& entry) {
+    if (directory_) {
+        return directory_->post(entry);
+    }
+    return posting::post(entry, *chart_, *ledger_);
+}
+
+void LedgerSession::defineAccountingPeriod(const domain::Period& period) {
+    if (directory_) {
+        directory_->defineAccountingPeriod(period);
+    } else {
+        ledger_->defineAccountingPeriod(period);
+    }
+}
+
+void LedgerSession::closeAccountingPeriod(const domain::Period& period) {
+    if (directory_) {
+        directory_->closeAccountingPeriod(period);
+    } else {
+        ledger_->closeAccountingPeriod(period);
+    }
+}
+
+void LedgerSession::defineComputedAccount(formula::ComputedAccountName name, std::string formulaSource) {
+    if (directory_) {
+        directory_->defineComputedAccount(std::move(name), std::move(formulaSource));
+    } else {
+        computedAccounts_->define(std::move(name), std::move(formulaSource));
+    }
+}
+
+void LedgerSession::replaceState(persistence::LoadedSession loaded) {
+    if (directory_) {
+        throw std::logic_error("a durable session's state can only change through its data directory");
+    }
     chart_ = std::move(loaded.chart);
     ledger_ = std::move(loaded.ledger);
     computedAccounts_ = std::move(loaded.computedAccounts);
