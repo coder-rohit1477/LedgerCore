@@ -3,9 +3,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
-#include <system_error>
 
 #include "ledgercore/persistence/PersistenceExceptions.h"
+
+#include "PlatformFile.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -28,10 +29,6 @@ namespace {
 
 constexpr std::size_t kBufferSize = std::size_t{64} * 1024;
 
-std::string describe(int errorCode) {
-    return std::error_code(errorCode, std::system_category()).message();
-}
-
 #ifdef _WIN32
 
 int lastError() noexcept {
@@ -44,41 +41,6 @@ int lastError() noexcept {
     return errno;
 }
 
-// Whether a sync error means "this filesystem or file type cannot be
-// synced" rather than "the data may not have reached storage".
-bool isSyncUnsupported(int errorCode) noexcept {
-    if (errorCode == EINVAL || errorCode == ENOTSUP || errorCode == ENOTTY) {
-        return true;
-    }
-#if EOPNOTSUPP != ENOTSUP
-    if (errorCode == EOPNOTSUPP) {
-        return true;
-    }
-#endif
-    return false;
-}
-
-// Flushes fd to stable storage; returns 0 or an errno value.
-int fullSync(int fd) noexcept {
-#ifdef __APPLE__
-    // fsync() on Apple platforms stops at the drive, whose volatile cache
-    // can still lose the data; F_FULLFSYNC asks the drive to flush too.
-    // Filesystems without it (some network/FUSE mounts) fall back to fsync.
-    if (::fcntl(fd, F_FULLFSYNC) == 0) {
-        return 0;
-    }
-    if (!isSyncUnsupported(errno)) {
-        return errno;
-    }
-#endif
-    while (::fsync(fd) != 0) {
-        if (errno != EINTR) {
-            return errno;
-        }
-    }
-    return 0;
-}
-
 #endif
 
 } // namespace
@@ -89,7 +51,7 @@ DurableFileWriter::DurableFileWriter(const std::filesystem::path& path) : path_(
                                   nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         throw PersistenceException("cannot open temporary file for writing: " + path.u8string() + ": "
-                                   + describe(lastError()));
+                                   + describeSystemError(lastError()));
     }
     handle_ = handle;
 #else
@@ -99,7 +61,7 @@ DurableFileWriter::DurableFileWriter(const std::filesystem::path& path) : path_(
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         throw PersistenceException("cannot open temporary file for writing: " + path.u8string() + ": "
-                                   + describe(lastError()));
+                                   + describeSystemError(lastError()));
     }
     fd_ = fd;
 #endif
@@ -111,7 +73,7 @@ DurableFileWriter::~DurableFileWriter() {
 }
 
 std::string DurableFileWriter::errorMessage() const {
-    return errorCode_ == 0 ? std::string() : describe(errorCode_);
+    return errorCode_ == 0 ? std::string() : describeSystemError(errorCode_);
 }
 
 DurableFileWriter::int_type DurableFileWriter::overflow(int_type ch) {
@@ -249,12 +211,12 @@ void replaceFileDurably(const std::filesystem::path& from, const std::filesystem
     // flushed to disk. Windows has no directory handle to sync instead.
     if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
         throw PersistenceException("failed to finalize snapshot at " + to.u8string() + ": "
-                                   + describe(lastError()));
+                                   + describeSystemError(lastError()));
     }
 #else
     if (::rename(from.c_str(), to.c_str()) != 0) {
         throw PersistenceException("failed to finalize snapshot at " + to.u8string() + ": "
-                                   + describe(lastError()));
+                                   + describeSystemError(lastError()));
     }
 
     // The rename is a change to the parent directory, which is only
@@ -270,14 +232,14 @@ void replaceFileDurably(const std::filesystem::path& from, const std::filesystem
     if (dirFd < 0) {
         throw PersistenceException("snapshot written to " + to.u8string()
                                    + ", but its directory could not be opened to make the write durable: "
-                                   + describe(lastError()));
+                                   + describeSystemError(lastError()));
     }
     const int syncError = fullSync(dirFd);
     ::close(dirFd);
     if (syncError != 0 && !isSyncUnsupported(syncError)) {
         throw PersistenceException("snapshot written to " + to.u8string()
                                    + ", but its directory could not be synced to make the write durable: "
-                                   + describe(syncError));
+                                   + describeSystemError(syncError));
     }
 #endif
 }
