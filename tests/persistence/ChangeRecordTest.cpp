@@ -273,13 +273,15 @@ TEST(ChangeRecordTest, AChangeTheFormatCannotRepresentIsRefusedWhenEncoded) {
                                                      JournalEntryLine::credit(s.account("4000").id(), usd(1))};
 
     constexpr std::int64_t kYear1850 = -3786825600;
-    constexpr std::int64_t kYear2300 = 10413792000;
+    // After the format's range, but before 2262: system_clock counts int64
+    // nanoseconds on Linux, so a later date is not representable at all.
+    constexpr std::int64_t kYear2250 = 8835955200;
     EXPECT_THROW(detail::encodeJournalEntry(JournalEntry::create(at(kYear1850), "Old", lines), s.chart),
                  PersistenceException);
-    EXPECT_THROW(detail::encodeJournalEntry(JournalEntry::create(at(kYear2300), "Far", lines), s.chart),
+    EXPECT_THROW(detail::encodeJournalEntry(JournalEntry::create(at(kYear2250), "Far", lines), s.chart),
                  PersistenceException);
     EXPECT_THROW(detail::encodeDefinePeriod(Period(at(kYear1850), at(kJan1st2026))), PersistenceException);
-    EXPECT_THROW(detail::encodeClosePeriod(Period(at(kJan1st2026), at(kYear2300))), PersistenceException);
+    EXPECT_THROW(detail::encodeClosePeriod(Period(at(kJan1st2026), at(kYear2250))), PersistenceException);
     EXPECT_THROW(detail::encodeRootAccount(AccountCode("10 00"), "Spaced", AccountType::Asset), PersistenceException);
     EXPECT_THROW(detail::encodeChildAccount(AccountCode("1000"), AccountCode("1\"1"), "Quoted"), PersistenceException);
 }
