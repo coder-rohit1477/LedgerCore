@@ -5,6 +5,7 @@
 #include <charconv>
 #include <fstream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -247,7 +248,7 @@ void DataDirectory::ensureUsable() const {
 }
 
 template <typename Apply>
-void DataDirectory::logThenApply(const std::string& record, Apply&& apply) {
+decltype(auto) DataDirectory::logThenApply(const std::string& record, Apply&& apply) {
     ensureUsable();
     try {
         log_->append(record);
@@ -258,7 +259,7 @@ void DataDirectory::logThenApply(const std::string& record, Apply&& apply) {
         throw;
     }
     try {
-        apply();
+        return apply();
     } catch (...) {
         broken_ = true;  // logged but not made: the ledger is behind its log
         throw;
@@ -271,9 +272,9 @@ const domain::Account& DataDirectory::addRootAccount(domain::AccountCode code, s
     domain::ChartOfAccounts& chart = *state_.chart;
     chart.checkCanAddRootAccount(code, name);
     const std::string record = detail::encodeRootAccount(code, name, type);
-    const domain::Account* added = nullptr;
-    logThenApply(record, [&] { added = &chart.addRootAccount(std::move(code), std::move(name), type); });
-    return *added;
+    return logThenApply(record, [&]() -> const domain::Account& {
+        return chart.addRootAccount(std::move(code), std::move(name), type);
+    });
 }
 
 const domain::Account& DataDirectory::addChildAccount(const domain::Account& parent, domain::AccountCode code,
@@ -281,24 +282,24 @@ const domain::Account& DataDirectory::addChildAccount(const domain::Account& par
     ensureUsable();
     domain::ChartOfAccounts& chart = *state_.chart;
     posting::checkCanAddChildAccount(chart, *state_.ledger, parent, code, name);
-    // The check established that parent belongs to chart, so this is
-    // parent itself.
-    domain::Account& owned = *chart.findByCode(parent.code());
+    // The check established that parent belongs to chart, so this finds
+    // parent itself -- the chart's own, mutable Account.
+    domain::Account* owned = chart.findByCode(parent.code());
+    if (owned != &parent) {
+        throw std::logic_error("posting::checkCanAddChildAccount() accepted a parent from another chart");
+    }
     const std::string record = detail::encodeChildAccount(parent.code(), code, name);
-    const domain::Account* added = nullptr;
-    logThenApply(record, [&] {
-        added = &posting::addChildAccount(chart, *state_.ledger, owned, std::move(code), std::move(name));
+    return logThenApply(record, [&]() -> const domain::Account& {
+        return posting::addChildAccount(chart, *state_.ledger, *owned, std::move(code), std::move(name));
     });
-    return *added;
 }
 
 ledger::PostingId DataDirectory::post(const domain::JournalEntry& entry) {
     ensureUsable();
     posting::PreparedPosting prepared = posting::prepare(entry, *state_.chart, *state_.ledger);
     const std::string record = detail::encodeJournalEntry(entry, *state_.chart);
-    std::optional<ledger::PostingId> id;
-    logThenApply(record, [&] { id = posting::commit(std::move(prepared), *state_.chart, *state_.ledger); });
-    return *id;
+    return logThenApply(record,
+                        [&] { return posting::commit(std::move(prepared), *state_.chart, *state_.ledger); });
 }
 
 void DataDirectory::defineAccountingPeriod(const domain::Period& period) {
