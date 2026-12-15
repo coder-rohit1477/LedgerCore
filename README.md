@@ -432,6 +432,7 @@ Build options:
 |---|---|---|
 | `LEDGERCORE_BUILD_TESTS` | `ON` when LedgerCore is the top-level project, `OFF` when included by another project | builds the test suite (and fetches GoogleTest) |
 | `LEDGERCORE_SANITIZE` | `OFF` | builds everything with ASan + UBSan |
+| `LEDGERCORE_WARNINGS_AS_ERRORS` | `OFF` | makes any compiler warning in LedgerCore's own targets an error (`-Werror` / `/WX`); CI turns it on. Off by default so a newer compiler's new warnings never break a source build |
 | `LEDGERCORE_INSTALL` | `ON` when LedgerCore is the top-level project, `OFF` when included by another project | installs the engine library as the `LedgerCore` CMake package |
 
 ### Using LedgerCore as a Library
@@ -485,14 +486,14 @@ Journal entry dates are supported from 1900-01-01 up to (not including) 2200-01-
 
 ### Continuous Integration
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push to `main` and every pull request, on `ubuntu-24.04` and `windows-2022`. Any configure, build, or test failure, sanitizer report, or clang-tidy finding fails the run; compiler warnings are reported (count in the job summary, each as an annotation) but not made fatal.
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push to `main` and every pull request, on `ubuntu-24.04` and `windows-2022`. Any configure, build, or test failure, sanitizer report, or clang-tidy finding fails the run. The GCC, sanitizer, and MSVC builds use `-DLEDGERCORE_WARNINGS_AS_ERRORS=ON`, so any compiler warning in project code fails them as well; the warning count is still written to the job summary.
 
 | Job | Toolchain / configuration | Checks |
 |---|---|---|
-| Build and test | GCC, `Release` | configure, build, full CTest suite, warning count, source tree left clean |
-| ASan + UBSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE=ON` | confirms both sanitizers are compiled in and linked, then the full CTest suite (with LeakSanitizer) |
+| Build and test | GCC, `Release`, warnings as errors | configure, build, full CTest suite, `strace` check that each save syncs the file, renames, then syncs the directory, source tree left clean |
+| ASan + UBSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE=ON`, warnings as errors | confirms both sanitizers are compiled in and linked, then the full CTest suite (with LeakSanitizer) |
 | Static analysis | clang-tidy 18 with [`.clang-tidy`](.clang-tidy) | every `src/**/*.cpp` file and project headers; any finding is an error |
-| Windows | MSVC (Visual Studio 2022, `windows-2022`), `Release` and `Debug` | configure, build, warning count, full CTest suite in both configurations, both configurations installed into one prefix and consumed by an external `find_package` project, source tree left clean |
+| Windows | MSVC (Visual Studio 2022, `windows-2022`), `Release` and `Debug`, warnings as errors | configure, build, full CTest suite in both configurations, both configurations installed into one prefix and consumed by an external `find_package` project, source tree left clean |
 | Fuzzing | Clang 18 + libFuzzer, ASan + UBSan, `-DLEDGERCORE_BUILD_FUZZERS=ON` | replays every seed corpus, then fuzzes each target for 60 s; any crash, sanitizer report, hang, or contract violation fails the job and uploads the failing input |
 
 To reproduce locally, use the build and sanitizer commands above (add `-DCMAKE_BUILD_TYPE=Release` or `Debug` to match CI), and for static analysis:

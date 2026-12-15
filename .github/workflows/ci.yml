@@ -18,7 +18,9 @@
 #                external find_package() consumer against each.
 #
 # Any failed configure, build, test, sanitizer report, or clang-tidy
-# finding fails the run. Compiler warnings are surfaced, not made fatal.
+# finding fails the run. The GCC, sanitizer, and MSVC builds set
+# LEDGERCORE_WARNINGS_AS_ERRORS=ON, so a warning in project code fails
+# them too; the warning-count steps still summarize what was reported.
 
 name: CI
 
@@ -50,7 +52,7 @@ jobs:
           g++ --version
 
       - name: Configure
-        run: cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+        run: cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
 
       - name: Build
         run: cmake --build build/release --parallel "$(nproc)" 2>&1 | tee build/release-build.log
@@ -123,7 +125,7 @@ jobs:
           g++ --version
 
       - name: Configure
-        run: cmake -S . -B build/sanitize -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_SANITIZE=ON
+        run: cmake -S . -B build/sanitize -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_SANITIZE=ON -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
 
       - name: Build
         run: cmake --build build/sanitize --parallel "$(nproc)"
@@ -227,7 +229,7 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build (Release and Debug)
