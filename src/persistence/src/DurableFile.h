@@ -86,4 +86,10 @@ private:
 // that does not support syncing a directory is not an error.
 void replaceFileDurably(const std::filesystem::path& from, const std::filesystem::path& to);
 
+// Makes changes to directory's entries (a file created, renamed, or
+// removed in it) durable: syncs the directory on POSIX (F_FULLFSYNC on
+// Apple), tolerating a file system that cannot. A no-op on Windows, which
+// has no directory handle to sync. Throws PersistenceException.
+void syncDirectory(const std::filesystem::path& directory);
+
 } // namespace ledgercore::persistence::detail

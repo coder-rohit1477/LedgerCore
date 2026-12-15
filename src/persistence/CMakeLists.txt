@@ -1,4 +1,5 @@
 add_library(ledgercore_persistence STATIC
+    src/DataDirectory.cpp
     src/DurableFile.cpp
     src/PlatformFile.cpp
     src/SessionStore.cpp
