@@ -7,6 +7,8 @@
 # sanitizer runtimes too; the package itself never carries those flags.
 if (LEDGERCORE_SANITIZE)
     set(consumer_flags "-fsanitize=address,undefined")
+elseif (LEDGERCORE_SANITIZE_THREAD)
+    set(consumer_flags "-fsanitize=thread")
 else()
     set(consumer_flags "")
 endif()

@@ -45,6 +45,7 @@ add_subdirectory(closing)
 add_subdirectory(journalquery)
 add_subdirectory(persistence)
 add_subdirectory(exceptionsafety)
+add_subdirectory(service)
 add_subdirectory(cli)
 
 # Package tests need the install rules, which exist only with

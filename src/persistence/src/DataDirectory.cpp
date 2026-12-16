@@ -5,6 +5,7 @@
 #include <charconv>
 #include <fstream>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -259,6 +260,9 @@ decltype(auto) DataDirectory::logThenApply(const std::string& record, Apply&& ap
         throw;
     }
     try {
+        // Durable from here on, so readers may now see it: they wait only
+        // for the in-memory step, never for the sync above.
+        const std::unique_lock<std::shared_mutex> exclusive(stateMutex_);
         return apply();
     } catch (...) {
         broken_ = true;  // logged but not made: the ledger is behind its log
