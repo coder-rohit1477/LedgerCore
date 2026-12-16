@@ -27,8 +27,9 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Persistence through the front door.** Loading a snapshot rebuilds the session by replaying every journal entry through `posting::post`, so a hand-edited file is held to exactly the rules live callers are; a failed load never yields a partial session.
 - **Crash-safe data directories.** With `--data-dir`, every change is checked without being made, appended to a write-ahead log and synced to stable storage, and only then made — so a change is reported only once it would survive a crash or power loss, and a rejected change is never logged. Each log record has separate header and payload CRC32C checksums, so a torn final record (a change never reported as made) is told apart from corruption; checkpoints swap in a new snapshot and an empty log, and are safe to interrupt at every step. An end-to-end test drives the real CLI and `SIGKILL`s it 25 times, mid-command and mid-checkpoint, checking that every acknowledged change survives; `strace` in CI checks that every append is synced.
 - **Exactly-once postings: idempotency keys and reversals.** A posting request may carry an idempotency key: retrying it — after a timeout, a lost reply, or a crash — returns the original entry instead of posting twice, and the same key with a *different* request is refused rather than silently answered. A retry is answered without being logged, since it changes nothing. A second crash test retries every post whose reply a `SIGKILL` cut off — deliberately covering a request lost before it arrived, a reply lost after the post was logged, and kills at random points — and requires *every* entry sent to be in the journal exactly once. Posted entries are never edited: a correction is a reversal, the exact mirror of the original, linked to it, reversible at most once, and — like every other rule — re-checked when a snapshot or log is replayed.
+- **A concurrent HTTP/JSON service.** `ledgercore-server` serves the ledger to many clients at once. Changes are serialized (a ledger needs one order of postings); reads run in parallel and never wait for a sync, because the exclusive lock covers only the in-memory step after a change is durable. Postings require an `Idempotency-Key`, so every client retry is safe; amounts are exact decimal strings, and unknown fields, unknown query parameters, and JSON numbers for money are rejected rather than ignored. Everything is bounded (worker threads, queued connections, body size, timeouts), it binds to loopback by default, and a failed log write takes it out of service (503) until a restart recovers. ThreadSanitizer runs the whole suite in CI, including clients racing to post the same keys over real sockets; removing any one lock makes it fail.
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 908 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 930 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
@@ -151,6 +152,12 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - Dates are `YYYY-MM-DD` (UTC midnight), validated against real calendar days and the supported range
 - `load` replaces the whole session atomically; a failed load leaves the current session untouched
 
+### HTTP/JSON Server
+- `ledgercore-server --data-dir <dir>` serves a data directory over HTTP (built with `-DLEDGERCORE_BUILD_SERVER=ON`); see [Running the Server](#running-the-server) for the API
+- Accounts, postings (`Idempotency-Key` required; a retry is answered `200` with `Idempotent-Replayed: true`), reversals, a paginated journal, and trial balances, with `/healthz` and `/readyz` for supervisors
+- Concurrent: any number of reads in parallel with one change at a time; durable before acknowledged, exactly as the CLI's data directories
+- SIGINT/SIGTERM stop it gracefully (requests in flight complete, then a checkpoint); a write-ahead log failure stops it with exit code 1, for a supervisor to restart it
+
 ### Period Accounting
 - Validated, half-open `Period` type: `[start, end)`
 - As-of reporting (single cutoff) and period-activity reporting (start/end range)
@@ -212,7 +219,9 @@ Why the layers look this way:
 | `closing` | Closing entries: closes Revenue/Expense balances into a retained-earnings Equity account through one posted closing entry | `domain`, `ledger`, `posting`, `trialbalance` |
 | `journalquery` | Read-only, deterministic filtering of posted journal history (date range, account, entry kind) | `domain`, `ledger` |
 | `persistence` | Versioned text snapshot save/load of a whole session (chart, journal history with keys and reversal links, computed definitions, accounting periods), replaying history through `posting`; crash-safe data directories (a snapshot plus a write-ahead log, checkpoints, recovery) | `domain`, `ledger`, `posting`, `computed`, `formula` |
-| `service` | A ledger in a data directory, safe to share between threads: changes serialized, reads in parallel and never blocked by a sync, crash-only on a log failure. The layer the network server is built on; not installed yet | `persistence`, `closing` |
+| `service` | A ledger in a data directory, safe to share between threads: changes serialized, reads in parallel and never blocked by a sync, crash-only on a log failure. The layer the server is built on; internal (not installed) | `persistence`, `closing` |
+| `textinput` | The text-to-domain translations both front ends share (dates, decimal amounts, account types), so the CLI and the server accept exactly the same input; internal | `domain`, `persistence` |
+| `server` | Optional (`LEDGERCORE_BUILD_SERVER`). The HTTP/JSON API as a protocol-independent `Api` (request in, response out — tested without sockets), its HTTP/1.1 adapter (cpp-httplib), and the `ledgercore-server` executable | `service`, `textinput`, `trialbalance`; cpp-httplib and nlohmann/json, header-only, pinned by SHA-256 |
 | `cli` | The `ledgercore` executable: REPL and `--script` modes, input parsing, report formatting, session ownership | `persistence`, `reporting` (and the rest transitively) |
 
 ## 6. Accounting Model
@@ -372,7 +381,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**908 tests**, all passing: 906 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; six POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory, and of the service, a `SIGKILL`-ed log writer, and two `SIGKILL`-ed CLI tests — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**930 tests** with the server enabled, as CI builds it (909 without it), all passing: 928 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; seven POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory, of the service, and of the API, a `SIGKILL`-ed log writer, and two `SIGKILL`-ed CLI tests — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
@@ -388,7 +397,8 @@ These limits bound recursion depth and time, **not total memory**: input size it
 | persistence (snapshots, exact timestamp reconstruction, non-ASCII paths, the write-ahead log, change records, data directories) | 176 |
 | exception safety (allocation-failure injection) | 7 |
 | service (every change, concurrent writers/readers/checkpoints, crash-only failure) | 6 |
-| cli (input parsing, command parsing, session, process-level end-to-end including `--version`, usage errors, paths with spaces, the demo script, data directories, and `SIGKILL` crash recovery) | 145 |
+| cli (input parsing, command parsing, session, process-level end-to-end including `--version`, usage errors, paths with spaces, the demo script, data directories, and `SIGKILL` crash recovery) | 146 |
+| server (every endpoint and error code without sockets; text round-tripping through a restart; a log failure answered 503; over real HTTP: body limits, concurrent clients racing the same keys, a graceful stop under load, an exclusive port) | 21 |
 | smoke | 1 |
 | package (an external `find_package` consumer: relocated install tree, and build tree) | 2 |
 
@@ -458,6 +468,7 @@ Build options:
 | `LEDGERCORE_SANITIZE` | `OFF` | builds everything with ASan + UBSan |
 | `LEDGERCORE_SANITIZE_THREAD` | `OFF` | builds everything with ThreadSanitizer (not combinable with `LEDGERCORE_SANITIZE`) |
 | `LEDGERCORE_WARNINGS_AS_ERRORS` | `OFF` | makes any compiler warning in LedgerCore's own targets an error (`-Werror` / `/WX`); CI turns it on. Off by default so a newer compiler's new warnings never break a source build |
+| `LEDGERCORE_BUILD_SERVER` | `OFF` | builds `ledgercore-server` and its tests; fetches cpp-httplib and nlohmann/json (header-only, pinned by SHA-256). Off by default so the engine and CLI build with no third-party code; CI turns it on |
 | `LEDGERCORE_INSTALL` | `ON` when LedgerCore is the top-level project, `OFF` when included by another project | installs the engine library as the `LedgerCore` CMake package |
 
 ### Using LedgerCore as a Library
@@ -511,7 +522,7 @@ Journal entry dates are supported from 1900-01-01 up to (not including) 2200-01-
 
 ### Continuous Integration
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push to `main` and every pull request, on `ubuntu-24.04` and `windows-2022`. Any configure, build, or test failure, sanitizer report, or clang-tidy finding fails the run. The GCC, sanitizer, and MSVC builds use `-DLEDGERCORE_WARNINGS_AS_ERRORS=ON`, so any compiler warning in project code fails them as well; the warning count is still written to the job summary.
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push to `main` and every pull request, on `ubuntu-24.04` and `windows-2022`. Any configure, build, or test failure, sanitizer report, or clang-tidy finding fails the run. The GCC, sanitizer, and MSVC builds use `-DLEDGERCORE_WARNINGS_AS_ERRORS=ON`, so any compiler warning in project code fails them as well; the warning count is still written to the job summary. Every job but fuzzing builds the server too (`-DLEDGERCORE_BUILD_SERVER=ON`).
 
 | Job | Toolchain / configuration | Checks |
 |---|---|---|
@@ -525,7 +536,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on 
 To reproduce locally, use the build and sanitizer commands above (add `-DCMAKE_BUILD_TYPE=Release` or `Debug` to match CI), and for static analysis:
 
 ```sh
-cmake -S . -B build-tidy -DCMAKE_CXX_COMPILER=clang++
+cmake -S . -B build-tidy -DCMAKE_CXX_COMPILER=clang++ -DLEDGERCORE_BUILD_SERVER=ON
 find src -name '*.cpp' | xargs clang-tidy -p build-tidy --quiet
 ```
 
@@ -554,6 +565,57 @@ build-fuzz/fuzz/ledgercore_snapshot_fuzzer -max_total_time=300 -timeout=5 \
 ```
 
 Seed corpora live in `fuzz/corpus/<target>/` and token dictionaries in `fuzz/dictionaries/<target>.dict`; fuzz in a scratch directory so the committed seeds stay small. A failing input is written to `crash-<hash>` (or `timeout-`, `oom-`); replay it with `build-fuzz/fuzz/ledgercore_<target>_fuzzer crash-<hash>`, fix the defect, and add a minimized copy (`-minimize_crash=1`) to the target's seed corpus so CTest replays it from then on.
+
+### Running the Server
+
+```sh
+cmake -S . -B build -DLEDGERCORE_BUILD_SERVER=ON
+cmake --build build
+./build/src/server/ledgercore-server --data-dir ./books            # http://127.0.0.1:8080
+```
+
+Options: `--currency <ISO code>` (for a new directory, default `USD`), `--host <address>` (default `127.0.0.1`; the API has no authentication, so binding wider is a deliberate choice, behind an authenticating proxy), `--port <n>` (`0` picks a free port; the chosen one is printed as `listening on http://...`), `--threads <n>` (default 8). One line per request goes to stderr. Exit codes: `0` stopped by SIGINT/SIGTERM, `1` a failure, `2` a usage error.
+
+```sh
+curl -s -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
+     -d '{"code": "1000", "name": "Cash", "type": "asset"}'
+curl -s -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
+     -d '{"code": "4000", "name": "Sales", "type": "revenue"}'
+curl -s -X POST localhost:8080/v1/entries -H 'Content-Type: application/json' -H 'Idempotency-Key: order-1001' \
+     -d '{"date": "2026-03-02", "description": "Order 1001",
+          "lines": [{"account": "1000", "debit": "12.50"}, {"account": "4000", "credit": "12.50"}]}'
+# {"date":"2026-03-02","description":"Order 1001","id":1,"idempotency_key":"order-1001","kind":"standard",
+#  "lines":[{"account":"1000","debit":"12.50"},{"account":"4000","credit":"12.50"}]}      -> 201 Created
+# The same request again -> 200, the same body, and Idempotent-Replayed: true
+curl -s 'localhost:8080/v1/trial-balance?as_of=2026-12-31'
+```
+
+| Endpoint | |
+|---|---|
+| `GET /healthz` | the process is up (`200`) |
+| `GET /readyz` | it is serving (`200`), or has stopped after a log failure (`503`) |
+| `GET /v1/accounts` | the chart in pre-order, each account with its `balance` (in its normal-balance terms; a group's is its children's total) |
+| `POST /v1/accounts` | `{"code", "name", "type"}` for a root account, or `{"code", "name", "parent"}` for a child (which takes its parent's type) → `201` |
+| `GET /v1/accounts/{code}` | one account |
+| `POST /v1/entries` | `{"date", "description", "lines": [{"account", "debit" \| "credit"}]}` with an `Idempotency-Key` header → `201` with `Location`, or `200` + `Idempotent-Replayed: true` for a retry |
+| `GET /v1/entries?after=&limit=` | the journal in posting order, `limit` (1–1000, default 100) entries after entry `after`; `next_after` is the `after` for the next page, or `null` |
+| `GET /v1/entries/{id}` | one entry, with `reverses` / `reversed_by` when it has them |
+| `POST /v1/entries/{id}/reversal` | `{"date", "description"?}` with an `Idempotency-Key` header: posts the exact mirror of entry `id` |
+| `GET /v1/trial-balance?as_of=` | the trial balance, cumulative or as of a date |
+
+Dates are `YYYY-MM-DD`; amounts are decimal strings (`"12.50"`), never JSON numbers. Every response is JSON and `Cache-Control: no-store`. Errors are `{"error": {"code", "message"}}`:
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | malformed: not JSON, a missing or mistyped field, an unknown field or query parameter, a bad date, amount, or key, no `Idempotency-Key` on a posting |
+| 404 | `not_found` | no such endpoint, account, or entry |
+| 405 | `method_not_allowed` | wrong method; `Allow` lists the right ones |
+| 409 | `idempotency_key_reused`, `already_reversed`, `account_exists` | conflicts with the ledger's state |
+| 413 | `payload_too_large` | body over 64 KiB |
+| 415 | `unsupported_media_type` | body not sent as `application/json` |
+| 422 | `unbalanced_entry`, `unknown_account`, `invalid_posting_target`, `period_closed`, `invalid_reversal`, `amount_out_of_range`, `rejected` | a well-formed change the ledger refuses; nothing changed, and the key is not used up |
+| 503 | `unavailable` | the server has stopped serving; for a change, its outcome is unknown — retry with the same key once it is back |
+| 500 | `internal` | anything else (details are logged, not returned) |
 
 ### Running the CLI
 
@@ -750,7 +812,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), and the `ledgercore` CLI.
 
-- 908 tests, all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 930 tests (with the server), all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 
@@ -765,6 +827,7 @@ Reasonable, currently-unimplemented future work:
 - Richer fiscal-period abstractions (e.g. named fiscal calendars) built on top of the existing `Period` primitive
 - Additional reporting capabilities (e.g. comparative periods, cash flow statement)
 - Performance work on full-history replay in `generateAsOf`/`generateForPeriod`, if a future use case demonstrates it's actually needed
+- Recording when each entry was posted in the snapshot and log. Today `PostedJournalEntry::postedAt()` is the time the entry was applied in the current process, so it changes across a restart; the server therefore does not expose it
 
 None of the above is implemented today.
 

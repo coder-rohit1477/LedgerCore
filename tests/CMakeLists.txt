@@ -46,6 +46,9 @@ add_subdirectory(journalquery)
 add_subdirectory(persistence)
 add_subdirectory(exceptionsafety)
 add_subdirectory(service)
+if (LEDGERCORE_BUILD_SERVER)
+    add_subdirectory(server)
+endif()
 add_subdirectory(cli)
 
 # Package tests need the install rules, which exist only with

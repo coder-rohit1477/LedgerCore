@@ -57,4 +57,7 @@ add_library(LedgerCore::ledgercore ALIAS ledgercore)
 
 add_subdirectory(textinput)
 add_subdirectory(service)
+if (LEDGERCORE_BUILD_SERVER)
+    add_subdirectory(server)
+endif()
 add_subdirectory(cli)
