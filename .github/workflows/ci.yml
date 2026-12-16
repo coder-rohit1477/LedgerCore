@@ -56,7 +56,7 @@ jobs:
           g++ --version
 
       - name: Configure
-        run: cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
+        run: cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON
 
       - name: Build
         run: cmake --build build/release --parallel "$(nproc)" 2>&1 | tee build/release-build.log
@@ -151,7 +151,7 @@ jobs:
           g++ --version
 
       - name: Configure
-        run: cmake -S . -B build/sanitize -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_SANITIZE=ON -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
+        run: cmake -S . -B build/sanitize -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_SANITIZE=ON -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON
 
       - name: Build
         run: cmake --build build/sanitize --parallel "$(nproc)"
@@ -191,7 +191,7 @@ jobs:
           g++ --version
 
       - name: Configure
-        run: cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_SANITIZE_THREAD=ON -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
+        run: cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_SANITIZE_THREAD=ON -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON
 
       - name: Build
         run: cmake --build build/tsan --parallel "$(nproc)"
@@ -222,7 +222,7 @@ jobs:
 
       # Configure only: clang-tidy needs compile_commands.json, not a build.
       - name: Configure
-        run: cmake -S . -B build/tidy -DCMAKE_CXX_COMPILER=clang++
+        run: cmake -S . -B build/tidy -DCMAKE_CXX_COMPILER=clang++ -DLEDGERCORE_BUILD_SERVER=ON
 
       - name: Run clang-tidy on src/
         run: |
@@ -291,7 +291,7 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build (Release and Debug)

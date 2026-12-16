@@ -34,6 +34,12 @@ option(LEDGERCORE_BUILD_TESTS "Build the LedgerCore test suite (fetches GoogleTe
 # into its own prefix.
 option(LEDGERCORE_INSTALL "Install the LedgerCore library as a CMake package" ${LEDGERCORE_IS_TOP_LEVEL})
 
+# The HTTP/JSON server (ledgercore-server) and its tests. Opt-in because
+# it is the only part that needs third-party code (two header-only
+# libraries, fetched pinned by hash); the engine and CLI stay
+# dependency-free.
+option(LEDGERCORE_BUILD_SERVER "Build the HTTP/JSON server (fetches cpp-httplib and nlohmann/json)" OFF)
+
 add_subdirectory(src)
 
 if (LEDGERCORE_INSTALL AND NOT LEDGERCORE_BUILD_FUZZERS)

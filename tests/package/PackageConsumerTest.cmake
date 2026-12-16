@@ -92,7 +92,7 @@ file(RENAME "${original_prefix}" "${relocated_prefix}")
 # --- Audit the installed tree -------------------------------------------
 file(GLOB_RECURSE installed_files RELATIVE "${relocated_prefix}" "${relocated_prefix}/*")
 foreach(installed_file IN LISTS installed_files)
-    if (NOT installed_file MATCHES "^(bin/ledgercore(\\.exe)?|include/ledgercore/[a-z]+/[A-Za-z]+\\.h|lib(64)?/(lib)?ledgercore_[a-z]+\\.(a|lib)|lib(64)?/cmake/LedgerCore/LedgerCore[A-Za-z-]*\\.cmake)$")
+    if (NOT installed_file MATCHES "^(bin/ledgercore(-server)?(\\.exe)?|include/ledgercore/[a-z]+/[A-Za-z]+\\.h|lib(64)?/(lib)?ledgercore_[a-z]+\\.(a|lib)|lib(64)?/cmake/LedgerCore/LedgerCore[A-Za-z-]*\\.cmake)$")
         message(FATAL_ERROR "Unexpected file in the install tree: ${installed_file}")
     endif()
 endforeach()
