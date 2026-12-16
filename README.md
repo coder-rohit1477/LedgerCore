@@ -28,7 +28,7 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Crash-safe data directories.** With `--data-dir`, every change is checked without being made, appended to a write-ahead log and synced to stable storage, and only then made — so a change is reported only once it would survive a crash or power loss, and a rejected change is never logged. Each log record has separate header and payload CRC32C checksums, so a torn final record (a change never reported as made) is told apart from corruption; checkpoints swap in a new snapshot and an empty log, and are safe to interrupt at every step. An end-to-end test drives the real CLI and `SIGKILL`s it 25 times, mid-command and mid-checkpoint, checking that every acknowledged change survives; `strace` in CI checks that every append is synced.
 - **Exactly-once postings: idempotency keys and reversals.** A posting request may carry an idempotency key: retrying it — after a timeout, a lost reply, or a crash — returns the original entry instead of posting twice, and the same key with a *different* request is refused rather than silently answered. A retry is answered without being logged, since it changes nothing. A second crash test retries every post whose reply a `SIGKILL` cut off — deliberately covering a request lost before it arrived, a reply lost after the post was logged, and kills at random points — and requires *every* entry sent to be in the journal exactly once. Posted entries are never edited: a correction is a reversal, the exact mirror of the original, linked to it, reversible at most once, and — like every other rule — re-checked when a snapshot or log is replayed.
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 902 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 908 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
@@ -212,6 +212,7 @@ Why the layers look this way:
 | `closing` | Closing entries: closes Revenue/Expense balances into a retained-earnings Equity account through one posted closing entry | `domain`, `ledger`, `posting`, `trialbalance` |
 | `journalquery` | Read-only, deterministic filtering of posted journal history (date range, account, entry kind) | `domain`, `ledger` |
 | `persistence` | Versioned text snapshot save/load of a whole session (chart, journal history with keys and reversal links, computed definitions, accounting periods), replaying history through `posting`; crash-safe data directories (a snapshot plus a write-ahead log, checkpoints, recovery) | `domain`, `ledger`, `posting`, `computed`, `formula` |
+| `service` | A ledger in a data directory, safe to share between threads: changes serialized, reads in parallel and never blocked by a sync, crash-only on a log failure. The layer the network server is built on; not installed yet | `persistence`, `closing` |
 | `cli` | The `ledgercore` executable: REPL and `--script` modes, input parsing, report formatting, session ownership | `persistence`, `reporting` (and the rest transitively) |
 
 ## 6. Accounting Model
@@ -371,22 +372,23 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**902 tests**, all passing: 900 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; five POSIX-only tests — a real `EFBIG` write failure, of the log and of a data directory, a `SIGKILL`-ed log writer, and two `SIGKILL`-ed CLI tests — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**908 tests**, all passing: 906 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; six POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory, and of the service, a `SIGKILL`-ed log writer, and two `SIGKILL`-ed CLI tests — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
 | domain (Account, ChartOfAccounts, Money, JournalEntry, NormalBalance, Period, date formatting, checked arithmetic) | 138 |
 | ledger | 18 |
-| posting | 59 |
+| posting (including idempotency keys and reversals) | 95 |
 | formula (Lexer, Rational, Parser, Evaluator) | 118 |
 | computed | 44 |
 | trialbalance | 54 |
 | reporting | 30 |
-| closing | 40 |
+| closing | 52 |
 | journalquery | 22 |
-| persistence (including exact timestamp reconstruction and non-ASCII paths) | 97 |
-| exception safety (allocation-failure injection) | 5 |
-| cli (input parsing, command parsing, session, process-level end-to-end including `--version`, usage errors, and paths with spaces, the demo script) | 126 |
+| persistence (snapshots, exact timestamp reconstruction, non-ASCII paths, the write-ahead log, change records, data directories) | 176 |
+| exception safety (allocation-failure injection) | 7 |
+| service (every change, concurrent writers/readers/checkpoints, crash-only failure) | 6 |
+| cli (input parsing, command parsing, session, process-level end-to-end including `--version`, usage errors, paths with spaces, the demo script, data directories, and `SIGKILL` crash recovery) | 145 |
 | smoke | 1 |
 | package (an external `find_package` consumer: relocated install tree, and build tree) | 2 |
 
@@ -430,6 +432,14 @@ ctest --test-dir build-sanitize --output-on-failure
 
 Any UB report aborts the offending test process, so it surfaces as a CTest failure.
 
+ThreadSanitizer cannot be combined with ASan, so it has its own option and build directory:
+
+```sh
+cmake -S . -B build-tsan -DLEDGERCORE_SANITIZE_THREAD=ON
+cmake --build build-tsan
+TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build-tsan --output-on-failure
+```
+
 On Windows, Visual Studio generators build several configurations in one build directory, so the configuration is chosen when building and testing (PowerShell or `cmd`):
 
 ```sh
@@ -438,7 +448,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-`LEDGERCORE_SANITIZE` is GCC/Clang-only; sanitizer and clang-tidy runs are part of the Linux CI.
+`LEDGERCORE_SANITIZE` and `LEDGERCORE_SANITIZE_THREAD` are GCC/Clang-only; sanitizer and clang-tidy runs are part of the Linux CI.
 
 Build options:
 
@@ -446,6 +456,7 @@ Build options:
 |---|---|---|
 | `LEDGERCORE_BUILD_TESTS` | `ON` when LedgerCore is the top-level project, `OFF` when included by another project | builds the test suite (and fetches GoogleTest) |
 | `LEDGERCORE_SANITIZE` | `OFF` | builds everything with ASan + UBSan |
+| `LEDGERCORE_SANITIZE_THREAD` | `OFF` | builds everything with ThreadSanitizer (not combinable with `LEDGERCORE_SANITIZE`) |
 | `LEDGERCORE_WARNINGS_AS_ERRORS` | `OFF` | makes any compiler warning in LedgerCore's own targets an error (`-Werror` / `/WX`); CI turns it on. Off by default so a newer compiler's new warnings never break a source build |
 | `LEDGERCORE_INSTALL` | `ON` when LedgerCore is the top-level project, `OFF` when included by another project | installs the engine library as the `LedgerCore` CMake package |
 
@@ -506,6 +517,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on 
 |---|---|---|
 | Build and test | GCC, `Release`, warnings as errors | configure, build, full CTest suite, `strace` checks that each save syncs the file, renames, then syncs the directory, and that each write-ahead log append is synced before the next, source tree left clean |
 | ASan + UBSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE=ON`, warnings as errors | confirms both sanitizers are compiled in and linked, then the full CTest suite (with LeakSanitizer) |
+| TSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE_THREAD=ON`, warnings as errors | confirms ThreadSanitizer is compiled in and linked, then the full CTest suite; any data race fails the test that hits it |
 | Static analysis | clang-tidy 18 with [`.clang-tidy`](.clang-tidy) | every `src/**/*.cpp` file and project headers; any finding is an error |
 | Windows | MSVC (Visual Studio 2022, `windows-2022`), `Release` and `Debug`, warnings as errors | configure, build, full CTest suite in both configurations, both configurations installed into one prefix and consumed by an external `find_package` project, source tree left clean |
 | Fuzzing | Clang 18 + libFuzzer, ASan + UBSan, `-DLEDGERCORE_BUILD_FUZZERS=ON` | replays every seed corpus, then fuzzes each target for 60 s; any crash, sanitizer report, hang, or contract violation fails the job and uploads the failing input |
@@ -738,7 +750,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), and the `ledgercore` CLI.
 
-- 902 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 908 tests, all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 

@@ -23,3 +23,24 @@ if (LEDGERCORE_SANITIZE)
     add_compile_options(${LEDGERCORE_SANITIZER_FLAGS} -g)
     add_link_options(-fsanitize=address,undefined)
 endif()
+
+# Opt-in ThreadSanitizer build, for the code that is shared between
+# threads (persistence::DataDirectory's reader lock, service::LedgerService):
+#   cmake -S . -B build-tsan -DLEDGERCORE_SANITIZE_THREAD=ON
+#
+# A separate option because TSan cannot be combined with ASan. Applied
+# directory-wide for the same reason as above. halt_on_error is set at run
+# time (TSAN_OPTIONS), so a data race fails the test that hits it.
+option(LEDGERCORE_SANITIZE_THREAD "Build with ThreadSanitizer" OFF)
+
+if (LEDGERCORE_SANITIZE_THREAD)
+    if (MSVC)
+        message(FATAL_ERROR "LEDGERCORE_SANITIZE_THREAD requires GCC or Clang (ThreadSanitizer)")
+    endif()
+    if (LEDGERCORE_SANITIZE)
+        message(FATAL_ERROR "LEDGERCORE_SANITIZE_THREAD cannot be combined with LEDGERCORE_SANITIZE")
+    endif()
+
+    add_compile_options(-fsanitize=thread -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=thread)
+endif()

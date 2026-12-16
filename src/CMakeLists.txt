@@ -55,4 +55,5 @@ target_link_libraries(ledgercore
 )
 add_library(LedgerCore::ledgercore ALIAS ledgercore)
 
+add_subdirectory(service)
 add_subdirectory(cli)

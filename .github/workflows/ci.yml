@@ -10,6 +10,9 @@
 #                cmake/Sanitizers.cmake): configure, build, full CTest suite.
 #                GCC's sanitizer runtimes (libasan, libubsan) are hard
 #                dependencies of g++ on Ubuntu, so no extra packages are needed.
+#   tsan         GCC, Debug, LEDGERCORE_SANITIZE_THREAD=ON (ThreadSanitizer):
+#                configure, build, full CTest suite -- any data race in the
+#                code shared between threads fails the test that hits it.
 #   clang-tidy   Static analysis of src/ with the repository's .clang-tidy.
 #   fuzz         Clang 18 + libFuzzer (ASan + UBSan): replays the seed
 #                corpora, then fuzzes each target for a bounded time.
@@ -166,6 +169,42 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build/sanitize --output-on-failure --parallel "$(nproc)"
+
+  tsan:
+    name: TSan (GCC, Debug)
+    runs-on: ubuntu-24.04
+    env:
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As for ASan: TSan's runtime cannot map its shadow memory under the
+      # high ASLR entropy of recent runner kernels.
+      - name: Make ASLR entropy compatible with TSan
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Toolchain
+        run: |
+          cmake --version
+          g++ --version
+
+      - name: Configure
+        run: cmake -S . -B build/tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_SANITIZE_THREAD=ON -DLEDGERCORE_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build/tsan --parallel "$(nproc)"
+
+      - name: Verify TSan is active
+        run: |
+          grep -q -- '-fsanitize=thread' build/tsan/compile_commands.json
+          grep -q '__tsan_init' <<<"$(nm build/tsan/tests/service/ledgercore_service_tests)"
+          grep -q 'libtsan' <<<"$(ldd build/tsan/tests/service/ledgercore_service_tests)"
+          echo "ThreadSanitizer flags, instrumentation, and runtime are present."
+
+      - name: Test
+        run: ctest --test-dir build/tsan --output-on-failure --parallel "$(nproc)"
 
   clang-tidy:
     name: Static analysis (clang-tidy)

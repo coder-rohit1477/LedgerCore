@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 
 #include "ledgercore/computed/ComputedAccountRegistry.h"
@@ -63,6 +64,14 @@ class WriteAheadLog;
 // refuses every further change and checkpoint: reopening it recovers
 // whatever the log durably holds. Reading the ledger stays possible.
 //
+// Threads: changes (and checkpoint()) must come from one thread at a
+// time -- the caller serializes them. Any number of other threads may
+// read chart(), ledger() and computedAccounts() concurrently with a
+// change, provided they hold lockForReading() for as long as they use
+// them. A change holds the matching exclusive lock only while it is made
+// in memory -- after its record is durable -- so readers never wait for a
+// sync, and never see a change that a crash could take back.
+//
 // Changes the snapshot format cannot represent -- dates outside
 // [1900-01-01, 2200-01-01), account codes or computed-account names
 // containing whitespace or '"' -- are refused with PersistenceException
@@ -91,6 +100,10 @@ public:
     const domain::ChartOfAccounts& chart() const noexcept { return *state_.chart; }
     const ledger::Ledger& ledger() const noexcept { return *state_.ledger; }
     const computed::ComputedAccountRegistry& computedAccounts() const noexcept { return *state_.computedAccounts; }
+
+    // Held while reading the ledger from a thread other than the one
+    // making changes (see above). Shared: readers do not block each other.
+    std::shared_lock<std::shared_mutex> lockForReading() const { return std::shared_lock<std::shared_mutex>(stateMutex_); }
 
     // The changes, each with the contract above and otherwise exactly
     // like the operation it names: ChartOfAccounts::addRootAccount(),
@@ -155,6 +168,8 @@ private:
     std::uint64_t replayedChanges_ = 0;
     std::size_t discardedTailBytes_ = 0;
     bool broken_ = false;
+    // Exclusive while a change is made in memory; shared by readers.
+    mutable std::shared_mutex stateMutex_;
 };
 
 } // namespace ledgercore::persistence
