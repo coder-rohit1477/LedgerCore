@@ -5,6 +5,7 @@
 #include <charconv>
 #include <fstream>
 #include <optional>
+#include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
