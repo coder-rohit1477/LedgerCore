@@ -1,22 +1,21 @@
-#include "InputParsing.h"
+#include "ledgercore/textinput/TextInput.h"
 
 #include <cctype>
 #include <exception>
 #include <string>
 
-#include "CommandParser.h"
 #include "ledgercore/persistence/SessionStore.h"
 
-namespace ledgercore::cli {
+namespace ledgercore::textinput {
 
 namespace {
 
 [[noreturn]] void rejectAmount(const std::string& text) {
-    throw CliUsageError("malformed amount: '" + text + "' (expected e.g. 250.00 or -0.10)");
+    throw InvalidInputError("malformed amount: '" + text + "' (expected e.g. 250.00 or -0.10)");
 }
 
 [[noreturn]] void rejectDate(const std::string& text) {
-    throw CliUsageError("malformed date: '" + text + "' (expected YYYY-MM-DD)");
+    throw InvalidInputError("malformed date: '" + text + "' (expected YYYY-MM-DD)");
 }
 
 std::int64_t parseDigitsOrRejectAmount(const std::string& digits, const std::string& original) {
@@ -94,7 +93,7 @@ domain::AccountType parseAccountType(const std::string& text) {
     if (lower == "expense") {
         return domain::AccountType::Expense;
     }
-    throw CliUsageError("unknown account type: '" + text + "' (expected asset|liability|equity|revenue|expense)");
+    throw InvalidInputError("unknown account type: '" + text + "' (expected asset|liability|equity|revenue|expense)");
 }
 
 domain::AccountCode parseAccountCode(const std::string& text) {
@@ -182,7 +181,7 @@ std::chrono::system_clock::time_point parseDate(const std::string& text) {
     // (2026-02-31 -> 2026-03-03), moving the entry into a different
     // period; reject it instead.
     if (day > daysInMonth(year, month)) {
-        throw CliUsageError("invalid calendar date: '" + text + "' (that month has only "
+        throw InvalidInputError("invalid calendar date: '" + text + "' (that month has only "
                             + std::to_string(daysInMonth(year, month)) + " days)");
     }
 
@@ -196,11 +195,16 @@ std::chrono::system_clock::time_point parseDate(const std::string& text) {
     const std::int64_t epochSeconds = days * 86400;
     if (epochSeconds < persistence::kMinSupportedDateEpochSeconds
         || epochSeconds >= persistence::kEndOfSupportedDatesEpochSeconds) {
-        throw CliUsageError("date out of supported range: '" + text + "' (supported: 1900-01-01 to 2199-12-31)");
+        throw InvalidInputError("date out of supported range: '" + text + "' (supported: 1900-01-01 to 2199-12-31)");
     }
     using DaysDuration = std::chrono::duration<std::int64_t, std::ratio<86400>>;
     return std::chrono::system_clock::time_point{}
            + std::chrono::duration_cast<std::chrono::system_clock::duration>(DaysDuration(days));
 }
 
-} // namespace ledgercore::cli
+std::string formatAmount(const domain::Money& amount) {
+    const std::string text = amount.toString();  // "-12.50 USD"
+    return text.substr(0, text.rfind(' '));
+}
+
+} // namespace ledgercore::textinput

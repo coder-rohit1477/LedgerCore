@@ -5,18 +5,18 @@
 #include <string>
 #include <vector>
 
+#include "ledgercore/textinput/TextInput.h"
+
 namespace ledgercore::cli {
 
 // Thrown for any CLI-level syntax problem: an unknown command/subcommand,
 // an unknown flag, a missing required flag or value, mutually exclusive
-// flags used together, or a malformed "code:amount" pair. Deliberately not
+// flags used together, or a malformed "code:amount" pair -- and, as the
+// same type, for a malformed date or amount (textinput). Deliberately not
 // a ledgercore::LedgerException -- it never represents an accounting-rule
 // violation, only a problem with how the command itself was written, and
 // the CLI's top-level error boundary maps the two to different exit codes.
-class CliUsageError : public std::runtime_error {
-public:
-    explicit CliUsageError(const std::string& message) : std::runtime_error(message) {}
-};
+using CliUsageError = textinput::InvalidInputError;
 
 // The eleven top-level verbs, plus their subcommands where they have more
 // than one, plus the REPL/script "exit" pseudo-command.

@@ -1,5 +1,8 @@
 #include "InputParsing.h"
 
+#include <cstdint>
+#include <string>
+
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -225,6 +228,15 @@ TEST(InputParsingTest, FarOutOfRangeDatesThrowCliUsageError) {
     EXPECT_THROW(parseDate("9999-12-31"), CliUsageError);
     EXPECT_THROW(parseDate("0000-01-01"), CliUsageError);
     EXPECT_THROW(parseDate("1677-01-01"), CliUsageError);
+}
+
+TEST(InputParsingTest, FormatAmountIsTheInverseOfParseAmount) {
+    using ledgercore::textinput::formatAmount;
+    const ledgercore::domain::Currency usd("USD");
+    for (const std::string text : {"0.00", "0.05", "12.50", "-0.10", "-250.00", "92233720368547758.07"}) {
+        EXPECT_EQ(formatAmount(parseAmount(text, usd)), text);
+    }
+    EXPECT_EQ(formatAmount(ledgercore::domain::Money::ofMinorUnits(INT64_MIN, usd)), "-92233720368547758.08");
 }
 
 } // namespace
