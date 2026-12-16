@@ -6,7 +6,6 @@ add_library(ledgercore_cli_logic STATIC
     src/CommandExecution.cpp
     src/LedgerSession.cpp
     src/CommandParser.cpp
-    src/InputParsing.cpp
     src/OutputFormatting.cpp
 )
 
@@ -31,6 +30,7 @@ target_link_libraries(ledgercore_cli_logic
         ledgercore_reporting
         ledgercore_closing
         ledgercore_journalquery
+        ledgercore_textinput
 )
 
 ledgercore_target_warnings(ledgercore_cli_logic)
