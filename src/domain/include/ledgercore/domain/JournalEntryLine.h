@@ -57,6 +57,15 @@ public:
     bool isDebit() const noexcept { return side_ == DebitCreditSide::Debit; }
     bool isCredit() const noexcept { return side_ == DebitCreditSide::Credit; }
 
+    // Same account, amount, and side.
+    friend bool operator==(const JournalEntryLine& lhs, const JournalEntryLine& rhs) noexcept {
+        return lhs.accountId_ == rhs.accountId_ && lhs.amount_ == rhs.amount_ && lhs.side_ == rhs.side_;
+    }
+
+    friend bool operator!=(const JournalEntryLine& lhs, const JournalEntryLine& rhs) noexcept {
+        return !(lhs == rhs);
+    }
+
 private:
     JournalEntryLine(AccountId accountId, Money amount, DebitCreditSide side)
         : accountId_(accountId), amount_(std::move(amount)), side_(side) {

@@ -1,6 +1,7 @@
 add_executable(ledgercore_posting_tests
     PostingEngineTest.cpp
     PreparedPostingTest.cpp
+    IdempotencyAndReversalTest.cpp
 )
 
 target_link_libraries(ledgercore_posting_tests

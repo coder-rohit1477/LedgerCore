@@ -5,6 +5,7 @@
 
 #include "ledgercore/domain/JournalEntry.h"
 #include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 
 namespace ledgercore::ledger {
 
@@ -29,15 +30,25 @@ public:
     const domain::JournalEntry& entry() const noexcept { return entry_; }
     std::chrono::system_clock::time_point postedAt() const noexcept { return postedAt_; }
 
+    // The idempotency key the posting request carried, if any.
+    const std::optional<IdempotencyKey>& idempotencyKey() const noexcept { return metadata_.idempotencyKey; }
+
+    // For a reversal entry, the posting it reverses.
+    std::optional<PostingId> reverses() const noexcept { return metadata_.reverses; }
+
+    const PostingMetadata& metadata() const noexcept { return metadata_; }
+
 private:
     friend class Ledger;
 
-    PostedJournalEntry(PostingId id, domain::JournalEntry entry, std::chrono::system_clock::time_point postedAt)
-        : id_(id), entry_(std::move(entry)), postedAt_(postedAt) {}
+    PostedJournalEntry(PostingId id, domain::JournalEntry entry, std::chrono::system_clock::time_point postedAt,
+                       PostingMetadata metadata)
+        : id_(id), entry_(std::move(entry)), postedAt_(postedAt), metadata_(std::move(metadata)) {}
 
     PostingId id_;
     domain::JournalEntry entry_;
     std::chrono::system_clock::time_point postedAt_;
+    PostingMetadata metadata_;
 };
 
 } // namespace ledgercore::ledger

@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -13,8 +15,10 @@
 #include "ledgercore/domain/Money.h"
 #include "ledgercore/domain/Period.h"
 #include "ledgercore/ledger/AccountingPeriod.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
 #include "ledgercore/ledger/PostedJournalEntry.h"
 #include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 
 // Forward declaration only -- Ledger does not depend on ChartOfAccounts.
 // This name is needed solely to name the parameter type of the single
@@ -85,6 +89,18 @@ public:
     // (the vector may reallocate) -- copy what must outlive one.
     const std::vector<PostedJournalEntry>& postedEntries() const noexcept { return postedEntries_; }
 
+    // The posted entry with this PostingId, or nullptr. O(1). The pointer
+    // is invalidated like a reference into postedEntries().
+    const PostedJournalEntry* findPosting(PostingId id) const noexcept;
+
+    // The posted entry whose request carried key, or nullptr. O(1)
+    // average; same pointer lifetime as findPosting().
+    const PostedJournalEntry* findByIdempotencyKey(const IdempotencyKey& key) const;
+
+    // The reversal entry posted for original, if it has been reversed
+    // (an entry is reversed at most once). O(1) average.
+    std::optional<PostingId> reversalOf(PostingId original) const;
+
     // How many posted entries are JournalEntryKind::Closing. O(1).
     std::size_t closingEntryCount() const noexcept { return closingEntryCount_; }
 
@@ -135,19 +151,23 @@ private:
                                      Ledger& ledger);
 
     // Applies already-computed, already-checked new balances and records
-    // exactly one PostedJournalEntry. By the time this runs, every
-    // business-rule check (account existence, posting target, currency
-    // match, Money overflow, periods, closing rules) has already succeeded
-    // in posting::prepare(), so nothing here can fail for a business
-    // reason. Against allocation failure it gives the strong guarantee,
-    // and entry and newBalances are moved from only once nothing can fail:
-    // if this throws, both are left intact, so the caller can retry.
+    // exactly one PostedJournalEntry with metadata. By the time this runs,
+    // every business-rule check (account existence, posting target,
+    // currency match, Money overflow, periods, closing rules, idempotency
+    // key unused, reversal rules) has already succeeded in
+    // posting::prepare(), so nothing here can fail for a business reason.
+    // Against allocation failure it gives the strong guarantee, and its
+    // arguments are moved from only once nothing can fail: if this
+    // throws, all three are left intact, so the caller can retry.
     PostingId commit(domain::JournalEntry&& entry,
-                     std::vector<std::pair<domain::AccountId, domain::Money>>&& newBalances);
+                     std::vector<std::pair<domain::AccountId, domain::Money>>&& newBalances,
+                     PostingMetadata&& metadata);
 
     domain::Currency currency_;
     std::unordered_map<std::uint64_t, domain::Money> balances_;
     std::vector<PostedJournalEntry> postedEntries_;
+    std::unordered_map<std::string, PostingId> postingsByIdempotencyKey_;
+    std::unordered_map<std::uint64_t, PostingId> reversalsByOriginal_;
     std::vector<AccountingPeriod> accountingPeriods_;
     std::uint64_t nextPostingId_ = 1;
     std::size_t closingEntryCount_ = 0;

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -98,8 +100,31 @@ static_assert(std::is_nothrow_move_constructible_v<PostedJournalEntry>,
               "appending a PostedJournalEntry into reserved capacity must not throw");
 static_assert(std::is_nothrow_move_assignable_v<domain::Money>, "storing a new balance must not throw");
 
+const PostedJournalEntry* Ledger::findPosting(PostingId id) const noexcept {
+    // PostingIds are assigned 1, 2, 3, ... in posting order, and entries
+    // are never removed, so posting N is postedEntries_[N - 1].
+    if (id.value() == 0 || id.value() > postedEntries_.size()) {
+        return nullptr;
+    }
+    return &postedEntries_[id.value() - 1];
+}
+
+const PostedJournalEntry* Ledger::findByIdempotencyKey(const IdempotencyKey& key) const {
+    const auto it = postingsByIdempotencyKey_.find(key.value());
+    return it == postingsByIdempotencyKey_.end() ? nullptr : findPosting(it->second);
+}
+
+std::optional<PostingId> Ledger::reversalOf(PostingId original) const {
+    const auto it = reversalsByOriginal_.find(original.value());
+    if (it == reversalsByOriginal_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
 PostingId Ledger::commit(domain::JournalEntry&& entry,
-                          std::vector<std::pair<domain::AccountId, domain::Money>>&& newBalances) {
+                          std::vector<std::pair<domain::AccountId, domain::Money>>&& newBalances,
+                          PostingMetadata&& metadata) {
     // Strong exception guarantee, so balances_ and postedEntries_ stay in
     // sync even if an allocation fails: every step that can allocate runs
     // before anything observable changes (or is rolled back), and the
@@ -118,6 +143,8 @@ PostingId Ledger::commit(domain::JournalEntry&& entry,
     slots.reserve(newBalances.size());
     std::vector<std::uint64_t> insertedKeys;
     insertedKeys.reserve(newBalances.size());
+    const PostingId id(nextPostingId_);
+    const std::string* indexedKey = nullptr;
     try {
         for (const auto& [accountId, newBalance] : newBalances) {
             const auto [slot, inserted] = balances_.try_emplace(accountId.value(), domain::Money::zero(currency_));
@@ -126,23 +153,34 @@ PostingId Ledger::commit(domain::JournalEntry&& entry,
                 insertedKeys.push_back(accountId.value());
             }
         }
+        // The indexes too: prepare() checked that neither entry exists.
+        if (metadata.idempotencyKey.has_value()) {
+            indexedKey = &postingsByIdempotencyKey_.emplace(metadata.idempotencyKey->value(), id).first->first;
+        }
+        if (metadata.reverses.has_value()) {
+            reversalsByOriginal_.emplace(metadata.reverses->value(), id);
+        }
     } catch (...) {
+        if (indexedKey != nullptr) {
+            postingsByIdempotencyKey_.erase(*indexedKey);
+        }
         for (const std::uint64_t key : insertedKeys) {
             balances_.erase(key);
         }
         throw;
     }
 
-    // Nothing below can throw; entry and newBalances are moved from only
-    // here, so a failure above leaves the caller's copies intact.
+    // Nothing below can throw; entry, newBalances and metadata are moved
+    // from only here, so a failure above leaves the caller's copies intact.
     for (std::size_t i = 0; i < newBalances.size(); ++i) {
         *slots[i] = std::move(newBalances[i].second);
     }
-    const PostingId id(nextPostingId_++);
+    ++nextPostingId_;
     if (entry.isClosing()) {
         ++closingEntryCount_;
     }
-    postedEntries_.push_back(PostedJournalEntry(id, std::move(entry), std::chrono::system_clock::now()));
+    postedEntries_.push_back(
+        PostedJournalEntry(id, std::move(entry), std::chrono::system_clock::now(), std::move(metadata)));
     ++revision_;
     return id;
 }

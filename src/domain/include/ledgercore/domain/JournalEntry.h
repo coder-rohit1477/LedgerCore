@@ -94,6 +94,17 @@ public:
     // nothing.
     std::chrono::system_clock::time_point closingCutoff() const;
 
+    // Value equality: same date, description, kind, and lines in the same
+    // order (currency and totals follow from the lines). Two posting
+    // requests carrying the same entry are the same request -- see
+    // posting::submit().
+    friend bool operator==(const JournalEntry& lhs, const JournalEntry& rhs) {
+        return lhs.date_ == rhs.date_ && lhs.kind_ == rhs.kind_ && lhs.description_ == rhs.description_
+               && lhs.lines_ == rhs.lines_;
+    }
+
+    friend bool operator!=(const JournalEntry& lhs, const JournalEntry& rhs) { return !(lhs == rhs); }
+
 private:
     static JournalEntry createValidated(std::chrono::system_clock::time_point date,
                                         std::string description,

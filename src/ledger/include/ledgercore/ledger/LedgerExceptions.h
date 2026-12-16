@@ -38,4 +38,11 @@ public:
     explicit AccountingPeriodAlreadyClosedException(const std::string& message) : LedgerException(message) {}
 };
 
+// IdempotencyKey: empty, longer than IdempotencyKey::kMaxLength, or with a
+// character outside A-Z a-z 0-9 - _ . :
+class InvalidIdempotencyKeyException : public ledgercore::LedgerException {
+public:
+    explicit InvalidIdempotencyKeyException(const std::string& message) : LedgerException(message) {}
+};
+
 } // namespace ledgercore::ledger
