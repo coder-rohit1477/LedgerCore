@@ -24,7 +24,10 @@
 #include "ledgercore/domain/Period.h"
 #include "ledgercore/formula/ComputedAccountName.h"
 #include "ledgercore/ledger/AccountingPeriod.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
 #include "ledgercore/ledger/PostedJournalEntry.h"
+#include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/posting/PostingEngine.h"
 #include "ledgercore/posting/PostingExceptions.h"
@@ -48,9 +51,18 @@ namespace {
 // v3: v2 plus PERIOD records (Ledger accounting periods). Written only when
 //     the ledger defines at least one accounting period, so snapshots
 //     without periods keep their v1/v2 bytes.
+//
+// v4: v3 plus posting metadata -- an ENTRY or CLOSING record may end with
+//     KEY <idempotency key> and then REVERSES <posting id>, in that order,
+//     each at most once. Written only when some posting has either, so
+//     every other snapshot keeps its v1-v3 bytes. A posting id is the
+//     posting's 1-based position in the journal, which replaying the
+//     journal in order reproduces.
 constexpr int kFormatVersionV1 = 1;
 constexpr int kFormatVersionWithClosing = 2;
 constexpr int kFormatVersionWithPeriods = 3;
+constexpr int kFormatVersionWithMetadata = 4;
+constexpr int kLatestFormatVersion = kFormatVersionWithMetadata;
 constexpr char kHeaderPrefix[] = "LEDGERCORE-SNAPSHOT v";
 
 // ---------------------------------------------------------------------
@@ -321,14 +333,23 @@ std::string encodeChildAccount(const domain::AccountCode& parentCode, const doma
     return "ACCOUNT CHILD " + parentCode.value() + ' ' + code.value() + ' ' + escapeQuoted(name) + '\n';
 }
 
-std::string encodeJournalEntry(const domain::JournalEntry& entry, const domain::ChartOfAccounts& chart) {
+std::string encodeJournalEntry(const domain::JournalEntry& entry, const ledger::PostingMetadata& metadata,
+                               const domain::ChartOfAccounts& chart) {
     if (!isSupportedDate(entry.date())) {
         throw PersistenceException("JournalEntry \"" + entry.description()
                                     + "\" has a date outside the supported range "
                                       "[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)");
     }
     std::string record = (entry.isClosing() ? "CLOSING " : "ENTRY ") + std::to_string(nanosSinceEpoch(entry.date()))
-                         + ' ' + escapeQuoted(entry.description()) + '\n';
+                         + ' ' + escapeQuoted(entry.description());
+    // An IdempotencyKey's alphabet never needs quoting (isSafeUnquotedField).
+    if (metadata.idempotencyKey.has_value()) {
+        record += " KEY " + metadata.idempotencyKey->value();
+    }
+    if (metadata.reverses.has_value()) {
+        record += " REVERSES " + std::to_string(metadata.reverses->value());
+    }
+    record += '\n';
     for (const domain::JournalEntryLine& line : entry.lines()) {
         const domain::Account* account = chart.findById(line.accountId());
         if (account == nullptr) {
@@ -368,10 +389,13 @@ namespace detail {
 void writeSnapshot(std::ostream& out, const domain::ChartOfAccounts& chart, const ledger::Ledger& ledger,
                    const computed::ComputedAccountRegistry& computedAccounts) {
     bool hasClosingEntry = false;
+    bool hasMetadata = false;
     for (const ledger::PostedJournalEntry& posted : ledger.postedEntries()) {
         hasClosingEntry = hasClosingEntry || posted.entry().isClosing();
+        hasMetadata = hasMetadata || posted.idempotencyKey().has_value() || posted.reverses().has_value();
     }
-    const int version = !ledger.accountingPeriods().empty() ? kFormatVersionWithPeriods
+    const int version = hasMetadata                         ? kFormatVersionWithMetadata
+                        : !ledger.accountingPeriods().empty() ? kFormatVersionWithPeriods
                         : hasClosingEntry                   ? kFormatVersionWithClosing
                                                             : kFormatVersionV1;
     out << kHeaderPrefix << version << '\n';
@@ -382,7 +406,7 @@ void writeSnapshot(std::ostream& out, const domain::ChartOfAccounts& chart, cons
         [&out](const domain::Account& account, std::size_t /*depth*/) { writeAccount(out, account); });
 
     for (const ledger::PostedJournalEntry& posted : ledger.postedEntries()) {
-        out << encodeJournalEntry(posted.entry(), chart);
+        out << encodeJournalEntry(posted.entry(), posted.metadata(), chart);
     }
 
     // Written after every journal record, in start order. The position is
@@ -542,7 +566,7 @@ std::int64_t readHeaderVersion(const std::vector<std::string>& lines, std::size_
     }
     const std::string versionText = headerLine.substr(std::char_traits<char>::length(kHeaderPrefix));
     const std::int64_t version = parseInt64Field(versionText, "header version", index + 1);
-    if (version != kFormatVersionV1 && version != kFormatVersionWithClosing && version != kFormatVersionWithPeriods) {
+    if (version < kFormatVersionV1 || version > kLatestFormatVersion) {
         throw PersistenceVersionException("unsupported snapshot version: " + versionText);
     }
     ++index;
@@ -562,6 +586,40 @@ domain::Currency readCurrency(const std::vector<std::string>& lines, std::size_t
     return domain::Currency(currencyTokens[1]);
 }
 
+// tokens[3...] of an ENTRY or CLOSING record: [KEY <key>] [REVERSES <id>],
+// in that order. Strict, so each posting has exactly one encoding.
+ledger::PostingMetadata parsePostingMetadata(const std::vector<std::string>& tokens, std::size_t lineNumber,
+                                             std::int64_t version) {
+    ledger::PostingMetadata metadata;
+    std::size_t i = 3;
+    if (i == tokens.size()) {
+        return metadata;
+    }
+    const std::string where = tokens[0] + " record at line " + std::to_string(lineNumber);
+    if (version < kFormatVersionWithMetadata) {
+        throw PersistenceFormatException(where + " has posting metadata, which requires snapshot format v4");
+    }
+    if (tokens[i] == "KEY" && i + 1 < tokens.size()) {
+        requireUnquotedField(tokens[i + 1], "idempotency key", lineNumber);
+        metadata.idempotencyKey = ledger::IdempotencyKey(tokens[i + 1]);
+        i += 2;
+    }
+    if (i < tokens.size() && tokens[i] == "REVERSES" && i + 1 < tokens.size()) {
+        const std::int64_t id = parseInt64Field(tokens[i + 1], "REVERSES posting id", lineNumber);
+        if (id <= 0) {
+            throw PersistenceFormatException("REVERSES posting id at line " + std::to_string(lineNumber)
+                                              + " must be positive");
+        }
+        metadata.reverses = ledger::PostingId(static_cast<std::uint64_t>(id));
+        i += 2;
+    }
+    if (i != tokens.size()) {
+        throw PersistenceFormatException("malformed " + where
+                                          + ": expected at most KEY <key> then REVERSES <posting id>");
+    }
+    return metadata;
+}
+
 // An ENTRY or CLOSING record plus its DEBIT/CREDIT lines (consumed from
 // lines at index), rebuilt through validated domain construction and
 // replayed through posting::post(), which also re-checks a closing
@@ -575,9 +633,10 @@ void replayJournalRecord(const std::vector<std::string>& tokens, std::size_t lin
         throw PersistenceFormatException("CLOSING record at line " + std::to_string(lineNumber)
                                           + " requires snapshot format v2");
     }
-    if (tokens.size() != 3) {
+    if (tokens.size() < 3) {
         throw PersistenceFormatException("malformed " + recordType + " record at line " + std::to_string(lineNumber));
     }
+    const ledger::PostingMetadata metadata = parsePostingMetadata(tokens, lineNumber, version);
     const std::int64_t nanos = parseInt64Field(tokens[1], recordType + " date", lineNumber);
     if (nanos < kMinSupportedNanos || nanos >= kEndOfSupportedNanos) {
         throw PersistenceFormatException(recordType + " date " + tokens[1] + " at line " + std::to_string(lineNumber)
@@ -591,7 +650,7 @@ void replayJournalRecord(const std::vector<std::string>& tokens, std::size_t lin
     const domain::JournalEntry entry = isClosing
                                            ? domain::JournalEntry::createClosing(date, description, std::move(entryLines))
                                            : domain::JournalEntry::create(date, description, std::move(entryLines));
-    posting::post(entry, chart, ledger);
+    posting::post(entry, metadata, chart, ledger);
 }
 
 // A PERIOD record, validated now but applied only after the whole journal
@@ -792,7 +851,7 @@ void applyChange(const std::string& record, domain::ChartOfAccounts& chart, ledg
     if (recordType == "ACCOUNT") {
         parseAccountRecord(tokens, 1, chart, ledger);
     } else if (recordType == "ENTRY" || recordType == "CLOSING") {
-        replayJournalRecord(tokens, 1, kFormatVersionWithPeriods, lines, index, chart, ledger);
+        replayJournalRecord(tokens, 1, kLatestFormatVersion, lines, index, chart, ledger);
     } else if (recordType == "DEFINE-PERIOD" || recordType == "CLOSE-PERIOD") {
         if (tokens.size() != 3) {
             throw PersistenceFormatException("malformed " + recordType + " record at line 1");

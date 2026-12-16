@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,9 +32,14 @@
 #include "ledgercore/domain/Money.h"
 #include "ledgercore/domain/Period.h"
 #include "ledgercore/formula/ComputedAccountName.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
 #include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/ledger/LedgerExceptions.h"
+#include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/posting/PostingEngine.h"
+#include "ledgercore/posting/PostingExceptions.h"
 
 #include "ChangeRecord.h"
 #include "SnapshotStream.h"
@@ -51,7 +57,10 @@ using ledgercore::domain::JournalEntryLine;
 using ledgercore::domain::Money;
 using ledgercore::domain::Period;
 using ledgercore::formula::ComputedAccountName;
+using ledgercore::ledger::IdempotencyKey;
 using ledgercore::ledger::Ledger;
+using ledgercore::ledger::PostingId;
+using ledgercore::ledger::PostingMetadata;
 using ledgercore::persistence::PersistenceException;
 using ledgercore::persistence::PersistenceFormatException;
 namespace detail = ledgercore::persistence::detail;
@@ -65,6 +74,22 @@ constexpr std::int64_t kDay = 86400;
 
 Money usd(std::int64_t cents) {
     return Money::ofMinorUnits(cents, Currency("USD"));
+}
+
+std::string encodeEntry(const JournalEntry& entry, const ChartOfAccounts& chart,
+                        const PostingMetadata& metadata = PostingMetadata{}) {
+    return detail::encodeJournalEntry(entry, metadata, chart);
+}
+
+PostingMetadata metadata(std::optional<std::string> key, std::optional<std::uint64_t> reverses) {
+    PostingMetadata result;
+    if (key.has_value()) {
+        result.idempotencyKey = IdempotencyKey(*key);
+    }
+    if (reverses.has_value()) {
+        result.reverses = PostingId(*reverses);
+    }
+    return result;
 }
 
 struct Session {
@@ -96,7 +121,7 @@ TEST(ChangeRecordTest, EachKindOfChangeHasOneExactText) {
               "ACCOUNT ROOT 1000 Asset \"Cash \\\"main\\\" \\\\ box\"\n");
     EXPECT_EQ(detail::encodeChildAccount(AccountCode("1000"), AccountCode("1010"), "Till\none"),
               "ACCOUNT CHILD 1000 1010 \"Till\\none\"\n");
-    EXPECT_EQ(detail::encodeJournalEntry(
+    EXPECT_EQ(encodeEntry(
                   JournalEntry::create(at(kJan1st2026), "Sale",
                                        {JournalEntryLine::debit(s.account("1000").id(), usd(1234)),
                                         JournalEntryLine::credit(s.account("4000").id(), usd(1234))}),
@@ -104,6 +129,21 @@ TEST(ChangeRecordTest, EachKindOfChangeHasOneExactText) {
               "ENTRY 1767225600000000000 \"Sale\"\n"
               "  DEBIT 1000 1234\n"
               "  CREDIT 4000 1234\n");
+    const JournalEntry reversal = JournalEntry::create(at(kJan1st2026), "Undo",
+                                                       {JournalEntryLine::credit(s.account("1000").id(), usd(1234)),
+                                                        JournalEntryLine::debit(s.account("4000").id(), usd(1234))});
+    EXPECT_EQ(encodeEntry(reversal, s.chart, metadata("refund:7", std::nullopt)),
+              "ENTRY 1767225600000000000 \"Undo\" KEY refund:7\n"
+              "  CREDIT 1000 1234\n"
+              "  DEBIT 4000 1234\n");
+    EXPECT_EQ(encodeEntry(reversal, s.chart, metadata(std::nullopt, 12)),
+              "ENTRY 1767225600000000000 \"Undo\" REVERSES 12\n"
+              "  CREDIT 1000 1234\n"
+              "  DEBIT 4000 1234\n");
+    EXPECT_EQ(encodeEntry(reversal, s.chart, metadata("refund:7", 12)),
+              "ENTRY 1767225600000000000 \"Undo\" KEY refund:7 REVERSES 12\n"
+              "  CREDIT 1000 1234\n"
+              "  DEBIT 4000 1234\n");
     const Period january(at(kJan1st2026), at(kJan1st2026 + 31 * kDay));
     EXPECT_EQ(detail::encodeDefinePeriod(january), "DEFINE-PERIOD 1767225600000000000 1769904000000000000\n");
     EXPECT_EQ(detail::encodeClosePeriod(january), "CLOSE-PERIOD 1767225600000000000 1769904000000000000\n");
@@ -138,9 +178,9 @@ protected:
         });
     }
 
-    void post(const JournalEntry& entry) {
-        change(detail::encodeJournalEntry(entry, live_.chart),
-               [&] { ledgercore::posting::post(entry, live_.chart, live_.ledger); });
+    void post(const JournalEntry& entry, const PostingMetadata& metadata = PostingMetadata{}) {
+        change(encodeEntry(entry, live_.chart, metadata),
+               [&] { ledgercore::posting::post(entry, metadata, live_.chart, live_.ledger); });
     }
 
     JournalEntry entry(std::int64_t day, const std::string& description,
@@ -179,14 +219,24 @@ TEST_F(ChangeRecordReplayTest, EveryKindOfChangeReplaysExactly) {
     post(plan.entry);
     change(detail::encodeClosePeriod(january), [&] { live_.ledger.closeAccountingPeriod(january); });
 
-    post(entry(40, "After the close", {{"1011", 100}, {"4000", -100}}));
+    post(entry(40, "After the close", {{"1011", 100}, {"4000", -100}}), metadata("order-1", std::nullopt));
+    post(ledgercore::posting::reversalOf(live_.ledger, PostingId(1), at(kJan1st2026 + 41 * kDay), "Undo the sale"),
+         metadata("refund-1", 1));
     change(detail::encodeComputedDefinition(ComputedAccountName("Net"), "#4000 - #5000"),
            [&] { live_.computed.define(ComputedAccountName("Net"), "#4000 - #5000"); });
     change(detail::encodeComputedDefinition(ComputedAccountName("Tax"), "@Net * 0.3"),
            [&] { live_.computed.define(ComputedAccountName("Tax"), "@Net * 0.3"); });
 
+    // The replayed key and reversal are enforced, not just recorded.
+    EXPECT_THROW(replayed_.apply(encodeEntry(entry(42, "Again", {{"1011", 1}, {"4000", -1}}), live_.chart,
+                                             metadata("order-1", std::nullopt))),
+                 ledgercore::posting::IdempotencyKeyReusedException);
+    EXPECT_THROW(replayed_.apply(encodeEntry(ledgercore::posting::reversalOf(live_.ledger, PostingId(1),
+                                                                             at(kJan1st2026 + 42 * kDay), "Twice"),
+                                             live_.chart, metadata(std::nullopt, 1))),
+                 ledgercore::posting::PostingAlreadyReversedException);
     // The replayed closed period is enforced, not just recorded.
-    EXPECT_ANY_THROW(replayed_.apply(detail::encodeJournalEntry(entry(5, "Too late", {{"1011", 1}, {"4000", -1}}),
+    EXPECT_ANY_THROW(replayed_.apply(encodeEntry(entry(5, "Too late", {{"1011", 1}, {"4000", -1}}),
                                                                 live_.chart)));
 }
 
@@ -240,6 +290,18 @@ TEST_F(ChangeRecordRejectTest, AnythingButOneWellFormedChangeIsRejected) {
     expectRejected<PersistenceFormatException>("ACCOUNT ROOT \"10 00\" Asset \"Space in code\"\n");
     expectRejected<PersistenceFormatException>("ACCOUNT CHILD 1000 \"10 10\" \"Space in child code\"\n");
     expectRejected<PersistenceFormatException>("COMPUTED \"a b\" \"1\"\n");
+    // Posting metadata: only KEY <key> then REVERSES <id>, each once. (As
+    // for every field, a quoted token whose text needs no quotes, such as
+    // KEY "a", reads as the unquoted one; save() never writes it.)
+    const std::string lines = "\n  DEBIT 1000 100\n  CREDIT 4000 100\n";
+    const std::string head = "ENTRY 1767312000000000000 \"Sale\"";
+    for (const std::string& tail : {" KEY", " KEY a b", " REVERSES", " REVERSES 1 KEY a", " KEY a KEY b",
+                                    " REVERSES 1 REVERSES 1", " NOTE x", " REVERSES 0", " REVERSES -1",
+                                    " REVERSES x", " KEY \"a b\""}) {
+        expectRejected<PersistenceFormatException>(head + tail + lines);
+    }
+    // A key outside IdempotencyKey's alphabet is unquoted yet invalid.
+    expectRejected<ledgercore::ledger::InvalidIdempotencyKeyException>(head + " KEY a/b" + lines);
 }
 
 TEST_F(ChangeRecordRejectTest, AnythingAfterTheChangeIsRejectedBeforeTheChangeIsMade) {
@@ -259,6 +321,9 @@ TEST_F(ChangeRecordRejectTest, AChangeTheStateRefusesIsRejected) {
     expectRejected<ledgercore::LedgerException>("CLOSE-PERIOD 1769904000000000000 1772323200000000000\n");
     expectRejected<ledgercore::LedgerException>("ENTRY 1767312000000000000 \"Unbalanced\"\n  DEBIT 1000 100\n  CREDIT 4000 99\n");
     expectRejected<ledgercore::LedgerException>("COMPUTED Bad \"#4000 +\"\n");
+    // A reversal of a posting that does not exist.
+    expectRejected<ledgercore::posting::UnknownPostingException>(
+        "ENTRY 1767312000000000000 \"Undo\" REVERSES 1\n  CREDIT 1000 100\n  DEBIT 4000 100\n");
 }
 
 // ---------------------------------------------------------------------
@@ -276,9 +341,9 @@ TEST(ChangeRecordTest, AChangeTheFormatCannotRepresentIsRefusedWhenEncoded) {
     // After the format's range, but before 2262: system_clock counts int64
     // nanoseconds on Linux, so a later date is not representable at all.
     constexpr std::int64_t kYear2250 = 8835955200;
-    EXPECT_THROW(detail::encodeJournalEntry(JournalEntry::create(at(kYear1850), "Old", lines), s.chart),
+    EXPECT_THROW(encodeEntry(JournalEntry::create(at(kYear1850), "Old", lines), s.chart),
                  PersistenceException);
-    EXPECT_THROW(detail::encodeJournalEntry(JournalEntry::create(at(kYear2250), "Far", lines), s.chart),
+    EXPECT_THROW(encodeEntry(JournalEntry::create(at(kYear2250), "Far", lines), s.chart),
                  PersistenceException);
     EXPECT_THROW(detail::encodeDefinePeriod(Period(at(kYear1850), at(kJan1st2026))), PersistenceException);
     EXPECT_THROW(detail::encodeClosePeriod(Period(at(kJan1st2026), at(kYear2250))), PersistenceException);

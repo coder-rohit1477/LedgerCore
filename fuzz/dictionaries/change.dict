@@ -21,3 +21,8 @@
 "\\n"
 "#"
 "@"
+# Posting metadata (snapshot format v4).
+" KEY "
+" REVERSES "
+" REVERSES 1"
+"order-1"

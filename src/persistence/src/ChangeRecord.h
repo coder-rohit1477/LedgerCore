@@ -10,6 +10,7 @@
 #include "ledgercore/domain/Period.h"
 #include "ledgercore/formula/ComputedAccountName.h"
 #include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 
 namespace ledgercore::persistence::detail {
 
@@ -37,8 +38,10 @@ std::string encodeRootAccount(const domain::AccountCode& code, const std::string
 std::string encodeChildAccount(const domain::AccountCode& parentCode, const domain::AccountCode& code,
                                const std::string& name);
 // Account codes are looked up in chart, which must contain every account
-// entry's lines refer to.
-std::string encodeJournalEntry(const domain::JournalEntry& entry, const domain::ChartOfAccounts& chart);
+// entry's lines refer to. metadata is the posting's idempotency key and
+// the posting it reverses, if any.
+std::string encodeJournalEntry(const domain::JournalEntry& entry, const ledger::PostingMetadata& metadata,
+                               const domain::ChartOfAccounts& chart);
 std::string encodeDefinePeriod(const domain::Period& period);
 std::string encodeClosePeriod(const domain::Period& period);
 std::string encodeComputedDefinition(const formula::ComputedAccountName& name, const std::string& formulaSource);

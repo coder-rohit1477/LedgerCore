@@ -295,11 +295,20 @@ const domain::Account& DataDirectory::addChildAccount(const domain::Account& par
 }
 
 ledger::PostingId DataDirectory::post(const domain::JournalEntry& entry) {
+    return submit(entry, ledger::PostingMetadata{}).id;
+}
+
+posting::PostingOutcome DataDirectory::submit(const domain::JournalEntry& entry,
+                                              const ledger::PostingMetadata& metadata) {
     ensureUsable();
-    posting::PreparedPosting prepared = posting::prepare(entry, *state_.chart, *state_.ledger);
-    const std::string record = detail::encodeJournalEntry(entry, *state_.chart);
-    return logThenApply(record,
-                        [&] { return posting::commit(std::move(prepared), *state_.chart, *state_.ledger); });
+    if (const std::optional<ledger::PostingId> earlier = posting::findReplay(entry, metadata, *state_.ledger)) {
+        return posting::PostingOutcome{*earlier, /*replayed=*/true};
+    }
+    posting::PreparedPosting prepared = posting::prepare(entry, metadata, *state_.chart, *state_.ledger);
+    const std::string record = detail::encodeJournalEntry(entry, metadata, *state_.chart);
+    const ledger::PostingId id = logThenApply(
+        record, [&] { return posting::commit(std::move(prepared), *state_.chart, *state_.ledger); });
+    return posting::PostingOutcome{id, /*replayed=*/false};
 }
 
 void DataDirectory::defineAccountingPeriod(const domain::Period& period) {
