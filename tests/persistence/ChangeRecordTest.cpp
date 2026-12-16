@@ -295,7 +295,7 @@ TEST_F(ChangeRecordRejectTest, AnythingButOneWellFormedChangeIsRejected) {
     // KEY "a", reads as the unquoted one; save() never writes it.)
     const std::string lines = "\n  DEBIT 1000 100\n  CREDIT 4000 100\n";
     const std::string head = "ENTRY 1767312000000000000 \"Sale\"";
-    for (const std::string& tail : {" KEY", " KEY a b", " REVERSES", " REVERSES 1 KEY a", " KEY a KEY b",
+    for (const std::string& tail : std::vector<std::string>{" KEY", " KEY a b", " REVERSES", " REVERSES 1 KEY a", " KEY a KEY b",
                                     " REVERSES 1 REVERSES 1", " NOTE x", " REVERSES 0", " REVERSES -1",
                                     " REVERSES x", " KEY \"a b\""}) {
         expectRejected<PersistenceFormatException>(head + tail + lines);

@@ -2474,7 +2474,7 @@ TEST(SessionStoreTest, PostingMetadataInAnOlderSnapshotIsRejected) {
                              "ENTRY 1767225600000000000 \"Sale\" KEY order-1\n"
                              "  DEBIT 1000 100\n"
                              "  CREDIT 4000 100\n";
-    for (const std::string& older : {"v1", "v2", "v3"}) {
+    for (const std::string& older : std::vector<std::string>{"v1", "v2", "v3"}) {
         writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT " + older + "\n" + body);
         EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceFormatException) << older;
     }
