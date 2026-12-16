@@ -26,8 +26,9 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Exception safety.** Posting, closing, adding accounts, and defining computed accounts are all-or-nothing. A dedicated test binary replaces the global allocator and re-runs each operation with every one of its allocations failing in turn, checking that no observable state changed.
 - **Persistence through the front door.** Loading a snapshot rebuilds the session by replaying every journal entry through `posting::post`, so a hand-edited file is held to exactly the rules live callers are; a failed load never yields a partial session.
 - **Crash-safe data directories.** With `--data-dir`, every change is checked without being made, appended to a write-ahead log and synced to stable storage, and only then made — so a change is reported only once it would survive a crash or power loss, and a rejected change is never logged. Each log record has separate header and payload CRC32C checksums, so a torn final record (a change never reported as made) is told apart from corruption; checkpoints swap in a new snapshot and an empty log, and are safe to interrupt at every step. An end-to-end test drives the real CLI and `SIGKILL`s it 25 times, mid-command and mid-checkpoint, checking that every acknowledged change survives; `strace` in CI checks that every append is synced.
+- **Exactly-once postings: idempotency keys and reversals.** A posting request may carry an idempotency key: retrying it — after a timeout, a lost reply, or a crash — returns the original entry instead of posting twice, and the same key with a *different* request is refused rather than silently answered. A retry is answered without being logged, since it changes nothing. A second crash test retries every post whose reply a `SIGKILL` cut off — deliberately covering a request lost before it arrived, a reply lost after the post was logged, and kills at random points — and requires *every* entry sent to be in the journal exactly once. Posted entries are never edited: a correction is a reversal, the exact mirror of the original, linked to it, reversible at most once, and — like every other rule — re-checked when a snapshot or log is replayed.
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 865 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 902 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
@@ -75,6 +76,9 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - Two-step posting for callers that must act in between (e.g. a write-ahead log): `posting::prepare` runs every check and returns a `PreparedPosting` without changing anything; `posting::commit` applies it and cannot fail for a business reason. `post` is `prepare` then `commit`
 - Stale preparations are refused: `ChartOfAccounts` and `Ledger` each expose a `revision()` that increases on every successful change, and `commit` rejects a `PreparedPosting` if either moved on since `prepare` (e.g. a target leaf that has since gained a child), for a different chart or ledger, or one already committed
 - A `commit` that fails on allocation leaves both the Ledger and the `PreparedPosting` intact, so the same commit can be retried
+- Idempotency keys (`ledger::IdempotencyKey`, 1–128 characters of `A-Z a-z 0-9 - _ . :`): `posting::submit` posts a request at most once — the same key with the same request (entry and reversal link) returns the earlier `PostingId` as a replay and changes nothing, even if the request would now be rejected (e.g. its period has since closed); the same key with a different request throws `IdempotencyKeyReusedException`. A rejected request does not use its key up. Keys never expire: the ledger keeps every posting anyway, and a late retry posting twice would cost far more than one key per entry
+- Reversals: posted entries are never edited or deleted. `posting::reversalOf` builds the mirror of a posting (same lines, same order, each on the other side), posted with `PostingMetadata::reverses` set; `prepare` requires the original to exist, not be reversed already, and be neither a closing entry nor a reversal, and the reversal to be its exact mirror dated no earlier — so a posting and its reversal always net to zero. A reversal may be dated in a later open period, which is how an entry in a closed period is corrected
+- `Ledger::findPosting`, `findByIdempotencyKey`, and `reversalOf` answer in O(1); the key and reversal indexes are updated inside `commit`'s strong exception guarantee
 
 ### Trial Balance
 - Cumulative Trial Balance (`generate`)
@@ -124,12 +128,13 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - Results keep the Ledger's posting order and are lifetime-safe copies; querying is read-only — see [§7](#journal-history-queries-1)
 
 ### Persistence
-- Versioned, deterministic, line-oriented text snapshot: `LEDGERCORE-SNAPSHOT v1`, `v2` when it contains a closing entry, `v3` when it defines accounting periods — always the lowest version that can represent the session
+- Versioned, deterministic, line-oriented text snapshot: `LEDGERCORE-SNAPSHOT v1`, `v2` when it contains a closing entry, `v3` when it defines accounting periods, `v4` when a posting has an idempotency key or reverses another — always the lowest version that can represent the session
 - AccountCode is the persisted account identity; AccountIds are regenerated on load
 - Money written as exact integer minor units; strings quoted and escaped
 - Journal entries are replayed on load through `JournalEntry::create` / `createClosing` and `posting::post` — never written into a Ledger directly
 - Closing entries are written as `CLOSING` records (same layout as `ENTRY`) under a `v2` header; a snapshot without closing entries is still written byte-for-byte as `v1`
-- Accounting periods are written as `PERIOD <start-ns> <end-ns> OPEN|CLOSED` records under a `v3` header, after every journal entry; all three versions load
+- Accounting periods are written as `PERIOD <start-ns> <end-ns> OPEN|CLOSED` records under a `v3` header, after every journal entry
+- Posting metadata is written at the end of an `ENTRY`/`CLOSING` line as `KEY <key>` then `REVERSES <posting id>` under a `v4` header; a posting id is the entry's position in the journal, which loading reproduces, and loading re-checks both through `posting::prepare`, so a hand-edited file cannot reuse a key or forge a reversal. All four versions load; `v1`–`v3` files carrying metadata are rejected
 - All-or-nothing load: a malformed or invalid file throws and never yields a partial session
 - Atomic, durable save: write a temporary file, flush it to stable storage (`fsync`; `F_FULLFSYNC` on macOS; `FlushFileBuffers` on Windows), rename it over the target, then sync the directory so the rename survives power loss too
 - Supported journal-entry dates: `[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)`; out-of-range dates are rejected on save, on load, and by the CLI, never clamped
@@ -141,7 +146,8 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 ### Command-Line Interface
 - `ledgercore` with no arguments starts an interactive REPL; `ledgercore --script <file>` runs commands from a file; `ledgercore --version` prints the version
 - `ledgercore --data-dir <dir>` (with or without `--script`) keeps the ledger in a data directory: every change is durable once it is reported, and the next run recovers it. `checkpoint` compacts the log; `load` is refused, since the directory is the ledger
-- Commands: `account`, `post`, `trial-balance`, `balance-sheet`, `income-statement`, `formula eval`, `computed`, `close`, `period`, `journal`, `save`, `load`, `checkpoint`, `exit`
+- Commands: `account`, `post`, `reverse`, `trial-balance`, `balance-sheet`, `income-statement`, `formula eval`, `computed`, `close`, `period`, `journal`, `save`, `load`, `checkpoint`, `exit`
+- `post ... --key <key>` makes a post safe to retry: a retry prints `entry #N was already posted with key '<key>'; nothing changed` and succeeds. `reverse <entry> --date <date> [--description <text>] [--key <key>]` posts the reversal of a journal entry; `journal` marks each entry's `key`, `reverses #N`, and `reversed by #N`
 - Dates are `YYYY-MM-DD` (UTC midnight), validated against real calendar days and the supported range
 - `load` replaces the whole session atomically; a failed load leaves the current session untouched
 
@@ -197,15 +203,15 @@ Why the layers look this way:
 | Module | Responsibility | Dependencies |
 |---|---|---|
 | `domain` | Accounting primitives and invariants: `Account`, `ChartOfAccounts`, `Money`, `Currency`, `JournalEntry`, `Period`, and the single normal-balance sign convention | none (project-internal) |
-| `ledger` | Posted-state truth: one signed balance per account, an append-only history of posted entries, and the accounting periods that govern which dates accept new postings | `domain` |
-| `posting` | The only component aware of both `JournalEntry` and `ChartOfAccounts`; validates and posts entries into a `Ledger` | `domain`, `ledger` |
+| `ledger` | Posted-state truth: one signed balance per account, an append-only history of posted entries with their idempotency keys and reversal links, and the accounting periods that govern which dates accept new postings | `domain` |
+| `posting` | The only component aware of both `JournalEntry` and `ChartOfAccounts`; validates and posts entries into a `Ledger`, answers retried requests by idempotency key, and builds and checks reversals | `domain`, `ledger` |
 | `trialbalance` | Cumulative / as-of / period-scoped snapshot projections of a `ChartOfAccounts` + `Ledger` pair | `domain`, `ledger` |
 | `formula` | A small expression language (lexer, parser, AST, evaluator) over `Money` and exact `Rational` scalars | `domain` |
 | `computed` | `@name` computed-account definitions, dependency resolution, and cycle detection, built on the formula engine | `domain`, `ledger`, `formula` |
 | `reporting` | Balance Sheet and Income Statement, derived from an already-generated Trial Balance | `domain`, `trialbalance` |
 | `closing` | Closing entries: closes Revenue/Expense balances into a retained-earnings Equity account through one posted closing entry | `domain`, `ledger`, `posting`, `trialbalance` |
 | `journalquery` | Read-only, deterministic filtering of posted journal history (date range, account, entry kind) | `domain`, `ledger` |
-| `persistence` | Versioned text snapshot save/load of a whole session (chart, journal history, computed definitions, accounting periods), replaying history through `posting` | `domain`, `ledger`, `posting`, `computed`, `formula` |
+| `persistence` | Versioned text snapshot save/load of a whole session (chart, journal history with keys and reversal links, computed definitions, accounting periods), replaying history through `posting`; crash-safe data directories (a snapshot plus a write-ahead log, checkpoints, recovery) | `domain`, `ledger`, `posting`, `computed`, `formula` |
 | `cli` | The `ledgercore` executable: REPL and `--script` modes, input parsing, report formatting, session ownership | `persistence`, `reporting` (and the rest transitively) |
 
 ## 6. Accounting Model
@@ -365,7 +371,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**865 tests**, all passing: 863 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; four POSIX-only tests — a real `EFBIG` write failure, of the log and of a data directory, a `SIGKILL`-ed log writer, and a `SIGKILL`-ed CLI — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**902 tests**, all passing: 900 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; five POSIX-only tests — a real `EFBIG` write failure, of the log and of a data directory, a `SIGKILL`-ed log writer, and two `SIGKILL`-ed CLI tests — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
@@ -563,6 +569,25 @@ ledgercore> checkpoint
 checkpoint: snapshot of change 42 written, log restarted
 ```
 
+A client that may retry gives each post an idempotency key; corrections are reversals, never edits:
+
+```
+ledgercore> post --date 2026-03-02 --description "Order 1001" --debit 1000:80.00 --credit 4000:80.00 --key order-1001
+posted entry #40
+ledgercore> post --date 2026-03-02 --description "Order 1001" --debit 1000:80.00 --credit 4000:80.00 --key order-1001
+entry #40 was already posted with key 'order-1001'; nothing changed
+ledgercore> reverse 40 --date 2026-03-05 --description "Order 1001 cancelled" --key cancel-1001
+posted entry #41, reversing entry #40
+ledgercore> journal --from 2026-03-02 --to 2026-03-06
+Journal (USD): 2 entries
+#40  2026-03-02  standard  "Order 1001"  key order-1001  reversed by #41
+  DEBIT   1000      Cash                             80.00 USD
+  CREDIT  4000      Sales                            80.00 USD
+#41  2026-03-05  standard  "Order 1001 cancelled"  key cancel-1001  reverses #40
+  CREDIT  1000      Cash                             80.00 USD
+  DEBIT   4000      Sales                            80.00 USD
+```
+
 Example script:
 
 ```
@@ -711,9 +736,9 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 ## 15. Current Status
 
-Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), and the `ledgercore` CLI.
+Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), and the `ledgercore` CLI.
 
-- 865 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 902 tests, all passing: GCC (CI) and AppleClang, in the normal and the AddressSanitizer/UndefinedBehaviorSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 

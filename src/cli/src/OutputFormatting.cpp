@@ -1,6 +1,7 @@
 #include "OutputFormatting.h"
 
 #include <iomanip>
+#include <optional>
 #include <string>
 
 #include "ledgercore/domain/AccountType.h"
@@ -8,6 +9,9 @@
 #include "ledgercore/domain/JournalEntry.h"
 #include "ledgercore/domain/JournalEntryLine.h"
 #include "ledgercore/domain/Money.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
+#include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/ledger/PostingId.h"
 #include "ledgercore/reporting/ReportLine.h"
 
 namespace ledgercore::cli {
@@ -123,13 +127,23 @@ void printAccountingPeriods(std::ostream& out, const ledger::Ledger& ledger) {
 }
 
 void printJournal(std::ostream& out, const std::vector<ledger::PostedJournalEntry>& entries,
-                  const domain::ChartOfAccounts& chart, const domain::Currency& currency) {
-    out << "Journal (" << currency.code() << "): " << entries.size() << (entries.size() == 1 ? " entry" : " entries")
-        << "\n";
+                  const domain::ChartOfAccounts& chart, const ledger::Ledger& ledger) {
+    out << "Journal (" << ledger.currency().code() << "): " << entries.size()
+        << (entries.size() == 1 ? " entry" : " entries") << "\n";
     for (const ledger::PostedJournalEntry& posted : entries) {
         const domain::JournalEntry& entry = posted.entry();
         out << "#" << posted.id().value() << "  " << domain::formatUtc(entry.date()) << "  "
-            << (entry.isClosing() ? "closing" : "standard") << "  \"" << entry.description() << "\"\n";
+            << (entry.isClosing() ? "closing" : "standard") << "  \"" << entry.description() << "\"";
+        if (const std::optional<ledger::IdempotencyKey>& key = posted.idempotencyKey()) {
+            out << "  key " << key->value();
+        }
+        if (const std::optional<ledger::PostingId> original = posted.reverses()) {
+            out << "  reverses #" << original->value();
+        }
+        if (const std::optional<ledger::PostingId> reversal = ledger.reversalOf(posted.id())) {
+            out << "  reversed by #" << reversal->value();
+        }
+        out << "\n";
         for (const domain::JournalEntryLine& line : entry.lines()) {
             const domain::Account* account = chart.findById(line.accountId());
             const std::string code = account != nullptr ? account->code().value() : "?";

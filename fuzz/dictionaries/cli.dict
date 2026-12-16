@@ -48,3 +48,6 @@
 ".00"
 "\x0a"
 "checkpoint"
+"reverse "
+" --key "
+"order-1"

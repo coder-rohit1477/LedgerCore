@@ -1,6 +1,7 @@
 #include "CommandExecution.h"
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -26,7 +27,10 @@
 #include "ledgercore/formula/ComputedAccountName.h"
 #include "ledgercore/formula/Evaluator.h"
 #include "ledgercore/formula/Parser.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
 #include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 #include "ledgercore/persistence/DataDirectory.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/persistence/SessionStore.h"
@@ -93,6 +97,34 @@ void executeAccountShow(const ParsedCommand& pc, LedgerSession& session, std::os
     printAccountDetail(out, *account);
 }
 
+// The metadata a post/reverse command's flags ask for (reverse adds the
+// entry it reverses).
+ledger::PostingMetadata requestMetadata(const ParsedCommand& pc) {
+    ledger::PostingMetadata metadata;
+    if (!pc.idempotencyKey.empty()) {
+        metadata.idempotencyKey = ledger::IdempotencyKey(pc.idempotencyKey);
+    }
+    return metadata;
+}
+
+// A retried request: success, since what it asked for is done -- but say
+// that this run changed nothing.
+void printReplay(std::ostream& out, const posting::PostingOutcome& outcome, const ParsedCommand& pc) {
+    out << "entry #" << outcome.id.value() << " was already posted with key '" << pc.idempotencyKey
+        << "'; nothing changed\n";
+}
+
+// An entry number as 'journal' prints it, without the '#': 1 or more.
+ledger::PostingId parseEntryNumber(const std::string& text) {
+    const bool digitsOnly = !text.empty() && text.size() <= 19
+                            && text.find_first_not_of("0123456789") == std::string::npos;
+    const std::uint64_t value = digitsOnly ? std::stoull(text) : 0;
+    if (value == 0) {
+        throw CliUsageError("invalid entry number: '" + text + "' (expected a number such as 12, as 'journal' shows it)");
+    }
+    return ledger::PostingId(value);
+}
+
 void executePost(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
     const std::chrono::system_clock::time_point date = parseDate(pc.date);
 
@@ -106,8 +138,27 @@ void executePost(const ParsedCommand& pc, LedgerSession& session, std::ostream& 
     }
 
     const domain::JournalEntry entry = domain::JournalEntry::create(date, pc.description, std::move(lines));
-    const ledger::PostingId id = session.post(entry);
-    out << "posted entry #" << id.value() << "\n";
+    const posting::PostingOutcome outcome = session.submit(entry, requestMetadata(pc));
+    if (outcome.replayed) {
+        printReplay(out, outcome, pc);
+        return;
+    }
+    out << "posted entry #" << outcome.id.value() << "\n";
+}
+
+void executeReverse(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
+    const ledger::PostingId original = parseEntryNumber(pc.entryNumber);
+    const std::string description =
+        pc.description.empty() ? "Reversal of entry #" + std::to_string(original.value()) : pc.description;
+    ledger::PostingMetadata metadata = requestMetadata(pc);
+    metadata.reverses = original;
+    const domain::JournalEntry entry = posting::reversalOf(session.ledger(), original, parseDate(pc.date), description);
+    const posting::PostingOutcome outcome = session.submit(entry, metadata);
+    if (outcome.replayed) {
+        printReplay(out, outcome, pc);
+        return;
+    }
+    out << "posted entry #" << outcome.id.value() << ", reversing entry #" << original.value() << "\n";
 }
 
 trialbalance::TrialBalance buildTrialBalance(const ParsedCommand& pc, LedgerSession& session) {
@@ -246,7 +297,7 @@ void executeJournal(const ParsedCommand& pc, LedgerSession& session, std::ostrea
     } else if (pc.closingOnly) {
         query = query.withKind(journalquery::EntryKindFilter::ClosingOnly);
     }
-    printJournal(out, journalquery::findJournalEntries(session.ledger(), query), session.chart(), session.currency());
+    printJournal(out, journalquery::findJournalEntries(session.ledger(), query), session.chart(), session.ledger());
 }
 
 void executeCheckpoint(LedgerSession& session, std::ostream& out) {
@@ -277,6 +328,9 @@ void execute(const ParsedCommand& pc, LedgerSession& session, std::ostream& out)
             return;
         case CommandKind::Post:
             executePost(pc, session, out);
+            return;
+        case CommandKind::Reverse:
+            executeReverse(pc, session, out);
             return;
         case CommandKind::TrialBalance:
             executeTrialBalance(pc, session, out);
