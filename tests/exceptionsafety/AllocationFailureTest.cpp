@@ -26,7 +26,9 @@
 #include "ledgercore/domain/JournalEntryLine.h"
 #include "ledgercore/domain/Money.h"
 #include "ledgercore/formula/ComputedAccountName.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
 #include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 #include "ledgercore/posting/PostingEngine.h"
 
 namespace {
@@ -120,7 +122,9 @@ using ledgercore::domain::JournalEntry;
 using ledgercore::domain::JournalEntryLine;
 using ledgercore::domain::Money;
 using ledgercore::formula::ComputedAccountName;
+using ledgercore::ledger::IdempotencyKey;
 using ledgercore::ledger::Ledger;
+using ledgercore::ledger::PostingMetadata;
 using ledgercore::posting::commit;
 using ledgercore::posting::post;
 using ledgercore::posting::PreparedPosting;
@@ -232,6 +236,43 @@ TEST(AllocationFailureTest, AFailedCommitLeavesThePreparedPostingIntactForRetry)
     EXPECT_EQ(books.ledger.postedEntries().back().entry().description(), "Rent");
     EXPECT_EQ(books.ledger.balance(books.rent), usd(30));
     EXPECT_EQ(books.ledger.balance(books.cash), usd(70));
+}
+
+TEST(AllocationFailureTest, AKeyedReversalIsAllOrNothingUnderAllocationFailure) {
+    // Commit also indexes the key and the reversal. A failure after either
+    // is indexed must remove it again -- and a leftover entry would point
+    // at the PostingId the *next* posting gets, so each failure is followed
+    // by a different posting before the indexes are checked.
+    int injected = 0;
+    for (int failures = 0;; ++failures) {
+        ASSERT_LT(failures, 10000) << "operation never completed";
+        Books books;
+        const ledgercore::ledger::PostingId sale = books.ledger.postedEntries().front().id();
+        const JournalEntry reversal = ledgercore::posting::reversalOf(books.ledger, sale, day(2), "Reverse");
+        PostingMetadata metadata;
+        metadata.idempotencyKey = IdempotencyKey("refund-1");
+        metadata.reverses = sale;
+
+        g_allocationsUntilFailure = failures;
+        try {
+            post(reversal, metadata, books.chart, books.ledger);
+            g_allocationsUntilFailure = -1;
+            EXPECT_EQ(books.ledger.reversalOf(sale), books.ledger.postedEntries().back().id());
+            EXPECT_NE(books.ledger.findByIdempotencyKey(IdempotencyKey("refund-1")), nullptr);
+            EXPECT_EQ(books.ledger.balance(books.cash), Money::zero(Currency("USD")));
+            break;
+        } catch (const std::bad_alloc&) {
+            g_allocationsUntilFailure = -1;
+            ++injected;
+        }
+        EXPECT_EQ(books.ledger.postedEntries().size(), 1u);
+        post(JournalEntry::create(day(3), "Rent", {JournalEntryLine::debit(books.rent, usd(30)),
+                                                   JournalEntryLine::credit(books.cash, usd(30))}),
+             books.chart, books.ledger);
+        EXPECT_EQ(books.ledger.findByIdempotencyKey(IdempotencyKey("refund-1")), nullptr) << "failure " << failures;
+        EXPECT_FALSE(books.ledger.reversalOf(sale).has_value()) << "failure " << failures;
+    }
+    EXPECT_GT(injected, 0) << "no allocation failure was injected";
 }
 
 TEST(AllocationFailureTest, ClosingEntryIsAllOrNothingUnderAllocationFailure) {

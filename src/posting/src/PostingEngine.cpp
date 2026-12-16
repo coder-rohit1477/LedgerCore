@@ -1,6 +1,7 @@
 #include "ledgercore/posting/PostingEngine.h"
 
 #include <chrono>
+#include <optional>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -128,9 +129,56 @@ void ensureClosingEntryIsComplete(const domain::JournalEntry& entry, const domai
     }
 }
 
+// Throws unless entry, posted with reverses = original, is a valid
+// reversal (see prepare()).
+void ensureValidReversal(const domain::JournalEntry& entry, ledger::PostingId original, const ledger::Ledger& ledger) {
+    const std::string originalText = "posting #" + std::to_string(original.value());
+    const ledger::PostedJournalEntry* posted = ledger.findPosting(original);
+    if (posted == nullptr) {
+        throw UnknownPostingException("No " + originalText + " to reverse");
+    }
+    if (const std::optional<ledger::PostingId> reversal = ledger.reversalOf(original)) {
+        throw PostingAlreadyReversedException("Cannot reverse " + originalText + ": posting #"
+                                              + std::to_string(reversal->value()) + " already reversed it");
+    }
+    if (posted->entry().isClosing()) {
+        throw InvalidReversalException("Cannot reverse " + originalText
+                                       + ": it is a closing entry (close the period again instead)");
+    }
+    if (const std::optional<ledger::PostingId> reversed = posted->reverses()) {
+        throw InvalidReversalException("Cannot reverse " + originalText + ": it is itself a reversal (of posting #"
+                                       + std::to_string(reversed->value()) + ")");
+    }
+    if (entry.isClosing()) {
+        throw InvalidReversalException("A reversal of " + originalText + " cannot be a closing entry");
+    }
+    if (entry.date() < posted->entry().date()) {
+        throw InvalidReversalException("A reversal of " + originalText + " cannot be dated before it ("
+                                       + domain::formatUtc(posted->entry().date()) + ")");
+    }
+    const std::vector<domain::JournalEntryLine>& lines = entry.lines();
+    const std::vector<domain::JournalEntryLine>& originalLines = posted->entry().lines();
+    bool mirrors = lines.size() == originalLines.size();
+    for (std::size_t i = 0; mirrors && i < lines.size(); ++i) {
+        mirrors = lines[i].accountId() == originalLines[i].accountId()
+                  && lines[i].amount() == originalLines[i].amount() && lines[i].side() != originalLines[i].side();
+    }
+    if (!mirrors) {
+        throw InvalidReversalException("A reversal of " + originalText
+                                       + " must have its lines in the same order, each on the other side");
+    }
+}
+
 } // namespace
 
 PreparedPosting prepare(const domain::JournalEntry& entry,
+                        const domain::ChartOfAccounts& chart,
+                        const ledger::Ledger& ledger) {
+    return prepare(entry, ledger::PostingMetadata{}, chart, ledger);
+}
+
+PreparedPosting prepare(const domain::JournalEntry& entry,
+                        const ledger::PostingMetadata& metadata,
                         const domain::ChartOfAccounts& chart,
                         const ledger::Ledger& ledger) {
     // Phase 1: validate. ledger is only read here and in phase 2.
@@ -170,6 +218,17 @@ PreparedPosting prepare(const domain::JournalEntry& entry,
         }
     }
 
+    // The request, beyond its entry.
+    if (metadata.idempotencyKey.has_value()) {
+        if (const ledger::PostedJournalEntry* earlier = ledger.findByIdempotencyKey(*metadata.idempotencyKey)) {
+            throw IdempotencyKeyReusedException("Idempotency key '" + metadata.idempotencyKey->value()
+                                                + "' was already used by posting #" + std::to_string(earlier->id().value()));
+        }
+    }
+    if (metadata.reverses.has_value()) {
+        ensureValidReversal(entry, *metadata.reverses, ledger);
+    }
+
     // Phase 2: compute. Aggregate duplicate AccountId lines into one net
     // delta per account, then compute each affected account's new
     // balance. MoneyOverflowException here rejects the entry before
@@ -201,7 +260,7 @@ PreparedPosting prepare(const domain::JournalEntry& entry,
     }
 
     // Phase 3 is commit(), which applies exactly this result.
-    return PreparedPosting(entry, std::move(newBalances), chart, ledger);
+    return PreparedPosting(entry, std::move(newBalances), metadata, chart, ledger);
 }
 
 ledger::PostingId commit(PreparedPosting&& prepared,
@@ -221,7 +280,8 @@ ledger::PostingId commit(PreparedPosting&& prepared,
     // Everything fallible has already succeeded in prepare(). Ledger::commit
     // moves from prepared only once it can no longer fail, so on
     // std::bad_alloc prepared is still whole and this call can be retried.
-    const ledger::PostingId id = ledger.commit(std::move(prepared.entry_), std::move(prepared.newBalances_));
+    const ledger::PostingId id =
+        ledger.commit(std::move(prepared.entry_), std::move(prepared.newBalances_), std::move(prepared.metadata_));
     prepared.chart_ = nullptr;
     prepared.ledger_ = nullptr;
     return id;
@@ -231,6 +291,58 @@ ledger::PostingId post(const domain::JournalEntry& entry,
                         const domain::ChartOfAccounts& chart,
                         ledger::Ledger& ledger) {
     return commit(prepare(entry, chart, ledger), chart, ledger);
+}
+
+ledger::PostingId post(const domain::JournalEntry& entry,
+                        const ledger::PostingMetadata& metadata,
+                        const domain::ChartOfAccounts& chart,
+                        ledger::Ledger& ledger) {
+    return commit(prepare(entry, metadata, chart, ledger), chart, ledger);
+}
+
+std::optional<ledger::PostingId> findReplay(const domain::JournalEntry& entry,
+                                            const ledger::PostingMetadata& metadata,
+                                            const ledger::Ledger& ledger) {
+    if (!metadata.idempotencyKey.has_value()) {
+        return std::nullopt;
+    }
+    const ledger::PostedJournalEntry* earlier = ledger.findByIdempotencyKey(*metadata.idempotencyKey);
+    if (earlier == nullptr) {
+        return std::nullopt;
+    }
+    if (earlier->entry() != entry || earlier->reverses() != metadata.reverses) {
+        throw IdempotencyKeyReusedException("Idempotency key '" + metadata.idempotencyKey->value()
+                                            + "' was already used by posting #" + std::to_string(earlier->id().value())
+                                            + " for a different request");
+    }
+    return earlier->id();
+}
+
+PostingOutcome submit(const domain::JournalEntry& entry,
+                      const ledger::PostingMetadata& metadata,
+                      const domain::ChartOfAccounts& chart,
+                      ledger::Ledger& ledger) {
+    if (const std::optional<ledger::PostingId> earlier = findReplay(entry, metadata, ledger)) {
+        return PostingOutcome{*earlier, /*replayed=*/true};
+    }
+    return PostingOutcome{post(entry, metadata, chart, ledger), /*replayed=*/false};
+}
+
+domain::JournalEntry reversalOf(const ledger::Ledger& ledger,
+                                ledger::PostingId original,
+                                std::chrono::system_clock::time_point date,
+                                std::string description) {
+    const ledger::PostedJournalEntry* posted = ledger.findPosting(original);
+    if (posted == nullptr) {
+        throw UnknownPostingException("No posting #" + std::to_string(original.value()) + " to reverse");
+    }
+    std::vector<domain::JournalEntryLine> lines;
+    lines.reserve(posted->entry().lines().size());
+    for (const domain::JournalEntryLine& line : posted->entry().lines()) {
+        lines.push_back(line.isDebit() ? domain::JournalEntryLine::credit(line.accountId(), line.amount())
+                                       : domain::JournalEntryLine::debit(line.accountId(), line.amount()));
+    }
+    return domain::JournalEntry::create(date, std::move(description), std::move(lines));
 }
 
 void checkCanAddChildAccount(const domain::ChartOfAccounts& chart,

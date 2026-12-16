@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,7 +15,9 @@
 #include "ledgercore/domain/JournalEntry.h"
 #include "ledgercore/domain/Money.h"
 #include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/ledger/PostedJournalEntry.h"
 #include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 
 namespace ledgercore::posting {
 
@@ -51,6 +55,7 @@ public:
     PreparedPosting(PreparedPosting&& other) noexcept
         : entry_(std::move(other.entry_)),
           newBalances_(std::move(other.newBalances_)),
+          metadata_(std::move(other.metadata_)),
           chart_(std::exchange(other.chart_, nullptr)),
           chartRevision_(other.chartRevision_),
           ledger_(std::exchange(other.ledger_, nullptr)),
@@ -62,8 +67,13 @@ public:
     // records before committing. Unspecified once committed or moved from.
     const domain::JournalEntry& entry() const noexcept { return entry_; }
 
+    // The metadata commit() will record with it (likewise unspecified once
+    // committed or moved from).
+    const ledger::PostingMetadata& metadata() const noexcept { return metadata_; }
+
 private:
     friend PreparedPosting prepare(const domain::JournalEntry& entry,
+                                   const ledger::PostingMetadata& metadata,
                                    const domain::ChartOfAccounts& chart,
                                    const ledger::Ledger& ledger);
     friend ledger::PostingId commit(PreparedPosting&& prepared,
@@ -72,10 +82,12 @@ private:
 
     PreparedPosting(domain::JournalEntry entry,
                     std::vector<std::pair<domain::AccountId, domain::Money>> newBalances,
+                    ledger::PostingMetadata metadata,
                     const domain::ChartOfAccounts& chart,
                     const ledger::Ledger& ledger)
         : entry_(std::move(entry)),
           newBalances_(std::move(newBalances)),
+          metadata_(std::move(metadata)),
           chart_(&chart),
           chartRevision_(chart.revision()),
           ledger_(&ledger),
@@ -83,6 +95,7 @@ private:
 
     domain::JournalEntry entry_;
     std::vector<std::pair<domain::AccountId, domain::Money>> newBalances_;
+    ledger::PostingMetadata metadata_;
     // Compared by address only, never dereferenced; nullptr once committed
     // or moved from.
     const domain::ChartOfAccounts* chart_;
@@ -139,6 +152,34 @@ PreparedPosting prepare(const domain::JournalEntry& entry,
                         const domain::ChartOfAccounts& chart,
                         const ledger::Ledger& ledger);
 
+// prepare() for a posting request with metadata (see PostingMetadata),
+// which commit() then records with the entry. Additionally, before
+// computing anything:
+//
+//   idempotencyKey  must not already be in ledger, whatever entry it came
+//                   with: else IdempotencyKeyReusedException. (submit()
+//                   turns a retry of the same request into a replay
+//                   instead.)
+//   reverses        the request is a reversal of that posting, so:
+//                   - it must exist (UnknownPostingException);
+//                   - it must not already be reversed
+//                     (PostingAlreadyReversedException);
+//                   - it must be neither a closing entry nor itself a
+//                     reversal, and entry must be its exact mirror -- a
+//                     Standard entry with the same lines in the same
+//                     order, each on the other side -- dated no earlier
+//                     than it (InvalidReversalException).
+//                   The description is free. So the reverses link can
+//                   never hide an arbitrary entry: a posting and its
+//                   reversal always net to zero on every account.
+//
+// These rules hold wherever an entry is posted -- live, or replayed from
+// a snapshot or a write-ahead log.
+PreparedPosting prepare(const domain::JournalEntry& entry,
+                        const ledger::PostingMetadata& metadata,
+                        const domain::ChartOfAccounts& chart,
+                        const ledger::Ledger& ledger);
+
 // Applies prepared to ledger and returns its PostingId. Throws
 // StalePreparedPostingException, changing nothing, if prepared was made
 // for a different chart or Ledger, either has changed since (revision()),
@@ -153,6 +194,53 @@ ledger::PostingId commit(PreparedPosting&& prepared,
 ledger::PostingId post(const domain::JournalEntry& entry,
                         const domain::ChartOfAccounts& chart,
                         ledger::Ledger& ledger);
+
+// commit(prepare(entry, metadata, chart, ledger), chart, ledger). Strict:
+// a used idempotency key is an error here, as it is when replaying a
+// snapshot. A client retrying a request wants submit().
+ledger::PostingId post(const domain::JournalEntry& entry,
+                        const ledger::PostingMetadata& metadata,
+                        const domain::ChartOfAccounts& chart,
+                        ledger::Ledger& ledger);
+
+// What submit() did with a request.
+struct PostingOutcome {
+    ledger::PostingId id;
+    // true: the request's idempotency key was already in the ledger, for
+    // this same request, and id is that earlier posting; nothing changed.
+    bool replayed = false;
+};
+
+// Whether a request is a retry of one ledger already posted. Returns
+// std::nullopt if metadata has no idempotency key, or the key is not in
+// ledger; the earlier posting's PostingId if the key is there with the
+// same request -- the same entry (operator==) and the same reverses.
+// Throws IdempotencyKeyReusedException if the key is there with a
+// different request: a client bug, or two clients sharing keys, that
+// returning the earlier result would hide. Changes nothing.
+std::optional<ledger::PostingId> findReplay(const domain::JournalEntry& entry,
+                                            const ledger::PostingMetadata& metadata,
+                                            const ledger::Ledger& ledger);
+
+// Posts a request a client may send more than once -- after a timeout, a
+// lost reply, or a crash -- so that it posts at most once: findReplay(),
+// and if it finds the earlier posting, returns it with replayed = true
+// and changes nothing; otherwise post(entry, metadata, chart, ledger).
+PostingOutcome submit(const domain::JournalEntry& entry,
+                      const ledger::PostingMetadata& metadata,
+                      const domain::ChartOfAccounts& chart,
+                      ledger::Ledger& ledger);
+
+// The entry that reverses the posting original: its lines in the same
+// order, each on the other side, dated date and described description.
+// Post it with metadata.reverses = original, which prepare() checks
+// (this function does not: it only builds the entry). Throws
+// UnknownPostingException if ledger has no posting original, and
+// whatever JournalEntry::create() throws for description.
+domain::JournalEntry reversalOf(const ledger::Ledger& ledger,
+                                ledger::PostingId original,
+                                std::chrono::system_clock::time_point date,
+                                std::string description);
 
 // The only public way to add a child account (ChartOfAccounts's own
 // child-attach operation is private, with this function as its sole

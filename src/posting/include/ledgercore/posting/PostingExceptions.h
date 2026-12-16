@@ -70,4 +70,32 @@ public:
     explicit PostedAccountCannotBecomeGroupException(const std::string& message) : LedgerException(message) {}
 };
 
+// prepare(): the request's idempotency key is already in the ledger; or
+// findReplay()/submit(): it is there with a different request.
+class IdempotencyKeyReusedException : public ledgercore::LedgerException {
+public:
+    explicit IdempotencyKeyReusedException(const std::string& message) : LedgerException(message) {}
+};
+
+// A PostingId that names no posting in the ledger: a reversal of a
+// posting that does not exist.
+class UnknownPostingException : public ledgercore::LedgerException {
+public:
+    explicit UnknownPostingException(const std::string& message) : LedgerException(message) {}
+};
+
+// A reversal of a posting that has already been reversed. Reversing it
+// again would undo it twice.
+class PostingAlreadyReversedException : public ledgercore::LedgerException {
+public:
+    explicit PostingAlreadyReversedException(const std::string& message) : LedgerException(message) {}
+};
+
+// A reversal that is not one: of a closing entry or of another reversal,
+// not the exact mirror of its original, or dated before it.
+class InvalidReversalException : public ledgercore::LedgerException {
+public:
+    explicit InvalidReversalException(const std::string& message) : LedgerException(message) {}
+};
+
 } // namespace ledgercore::posting
