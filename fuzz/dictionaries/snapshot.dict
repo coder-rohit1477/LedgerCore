@@ -28,3 +28,9 @@
 "7258118400000000000"
 "9223372036854775807"
 "-9223372036854775808"
+# Posting metadata (snapshot format v4).
+" KEY "
+" REVERSES "
+" REVERSES 1"
+"order-1"
+" v4"

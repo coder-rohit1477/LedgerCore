@@ -35,7 +35,10 @@
 #include "ledgercore/formula/ComputedAccountName.h"
 #include "ledgercore/formula/FormulaExceptions.h"
 #include "ledgercore/journalquery/JournalQuery.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
 #include "ledgercore/ledger/Ledger.h"
+#include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/persistence/SessionStore.h"
 #include "ledgercore/posting/PostingEngine.h"
@@ -1374,9 +1377,9 @@ TEST(SessionStoreTest, V2SnapshotIsAcceptedAndUnknownVersionStillRejected) {
     LoadedSession loaded = ledgercore::persistence::load(file.path());
     EXPECT_NE(loaded.chart->findByCode(AccountCode("1000")), nullptr);
 
-    // v3 (accounting periods) is the newest supported version; the next
+    // v4 (posting metadata) is the newest supported version; the next
     // unknown version must still be rejected.
-    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v4\nCURRENCY USD\n");
+    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v5\nCURRENCY USD\n");
     EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceVersionException);
 }
 
@@ -2380,3 +2383,121 @@ TEST(SessionStoreTest, FailuresOnANonAsciiPathAreReportedAsPersistenceExceptions
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);
 }
+
+// ---------------------------------------------------------------------
+// Posting metadata (v4): idempotency keys and reversals
+// ---------------------------------------------------------------------
+
+namespace {
+
+// Cash and Revenue, a keyed sale (#1), an unkeyed sale (#2), and a keyed
+// reversal of #1 (#3).
+void setUpKeyedAndReversed(ChartOfAccounts& chart, Ledger& ledger) {
+    const StandardAccounts accounts = setUpStandardChart(chart);
+    const Currency usd("USD");
+    const auto sale = [&](int dayNumber, const std::string& description, std::int64_t major) {
+        return JournalEntry::create(day(dayNumber), description,
+                                    {JournalEntryLine::debit(accounts.cash, Money::fromMajorUnits(major, 0, usd)),
+                                     JournalEntryLine::credit(accounts.revenue, Money::fromMajorUnits(major, 0, usd))});
+    };
+    ledgercore::ledger::PostingMetadata keyed;
+    keyed.idempotencyKey = ledgercore::ledger::IdempotencyKey("order-1");
+    const auto first = post(sale(1, "Sale", 100), keyed, chart, ledger);
+    post(sale(2, "Cash sale", 30), chart, ledger);
+    ledgercore::ledger::PostingMetadata reversal;
+    reversal.idempotencyKey = ledgercore::ledger::IdempotencyKey("refund-1");
+    reversal.reverses = first;
+    post(ledgercore::posting::reversalOf(ledger, first, day(3), "Refund"), reversal, chart, ledger);
+}
+
+} // namespace
+
+TEST(SessionStoreTest, PostingMetadataIsWrittenUnderAV4Header) {
+    ChartOfAccounts chart;
+    Ledger ledger(Currency("USD"));
+    ComputedAccountRegistry registry;
+    setUpKeyedAndReversed(chart, ledger);
+
+    const ScopedTempFile file(uniqueTempPath("v4_metadata"));
+    ledgercore::persistence::save(chart, ledger, registry, file.path());
+    const std::string content = readRawFile(file.path());
+    EXPECT_EQ(content.rfind("LEDGERCORE-SNAPSHOT v4\n", 0), 0u);
+    EXPECT_NE(content.find("\"Sale\" KEY order-1\n"), std::string::npos) << content;
+    EXPECT_NE(content.find("\"Cash sale\"\n"), std::string::npos) << content;
+    EXPECT_NE(content.find("\"Refund\" KEY refund-1 REVERSES 1\n"), std::string::npos) << content;
+}
+
+TEST(SessionStoreTest, PostingMetadataRoundTripsAndIsEnforcedAfterReload) {
+    ChartOfAccounts chart;
+    Ledger ledger(Currency("USD"));
+    ComputedAccountRegistry registry;
+    setUpKeyedAndReversed(chart, ledger);
+
+    const ScopedTempFile file(uniqueTempPath("metadata_round_trip"));
+    const ScopedTempFile again(uniqueTempPath("metadata_round_trip_again"));
+    ledgercore::persistence::save(chart, ledger, registry, file.path());
+    LoadedSession loaded = ledgercore::persistence::load(file.path());
+    ledgercore::persistence::save(*loaded.chart, *loaded.ledger, *loaded.computedAccounts, again.path());
+    EXPECT_EQ(readRawFile(file.path()), readRawFile(again.path()));
+
+    const Ledger& reloaded = *loaded.ledger;
+    ASSERT_EQ(reloaded.postedEntries().size(), 3u);
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(reloaded.postedEntries()[i].id(), ledger.postedEntries()[i].id());
+        EXPECT_EQ(reloaded.postedEntries()[i].idempotencyKey(), ledger.postedEntries()[i].idempotencyKey());
+        EXPECT_EQ(reloaded.postedEntries()[i].reverses(), ledger.postedEntries()[i].reverses());
+    }
+    const ledgercore::ledger::PostingId first = reloaded.postedEntries()[0].id();
+    EXPECT_EQ(reloaded.reversalOf(first), reloaded.postedEntries()[2].id());
+    EXPECT_EQ(reloaded.findByIdempotencyKey(ledgercore::ledger::IdempotencyKey("order-1"))->id(), first);
+
+    // A retry after the reload is still a replay, and the reversal still
+    // cannot be repeated.
+    ledgercore::ledger::PostingMetadata keyed;
+    keyed.idempotencyKey = ledgercore::ledger::IdempotencyKey("order-1");
+    const auto outcome = ledgercore::posting::submit(reloaded.postedEntries()[0].entry(), keyed, *loaded.chart,
+                                                     *loaded.ledger);
+    EXPECT_TRUE(outcome.replayed);
+    EXPECT_EQ(outcome.id, first);
+    ledgercore::ledger::PostingMetadata again2;
+    again2.reverses = first;
+    EXPECT_THROW(post(ledgercore::posting::reversalOf(reloaded, first, day(4), "Twice"), again2, *loaded.chart,
+                      *loaded.ledger),
+                 ledgercore::posting::PostingAlreadyReversedException);
+}
+
+TEST(SessionStoreTest, PostingMetadataInAnOlderSnapshotIsRejected) {
+    const ScopedTempFile file(uniqueTempPath("metadata_in_v3"));
+    const std::string body = "CURRENCY USD\n"
+                             "ACCOUNT ROOT 1000 Asset \"Cash\"\n"
+                             "ACCOUNT ROOT 4000 Revenue \"Sales\"\n"
+                             "ENTRY 1767225600000000000 \"Sale\" KEY order-1\n"
+                             "  DEBIT 1000 100\n"
+                             "  CREDIT 4000 100\n";
+    for (const std::string& older : {"v1", "v2", "v3"}) {
+        writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT " + older + "\n" + body);
+        EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceFormatException) << older;
+    }
+    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v4\n" + body);
+    EXPECT_NO_THROW(ledgercore::persistence::load(file.path()));
+}
+
+TEST(SessionStoreTest, AHandEditedSnapshotCannotBreakTheMetadataRules) {
+    const ScopedTempFile file(uniqueTempPath("bad_metadata"));
+    const std::string head = "LEDGERCORE-SNAPSHOT v4\nCURRENCY USD\n"
+                             "ACCOUNT ROOT 1000 Asset \"Cash\"\n"
+                             "ACCOUNT ROOT 4000 Revenue \"Sales\"\n"
+                             "ENTRY 1767225600000000000 \"Sale\" KEY order-1\n"
+                             "  DEBIT 1000 100\n"
+                             "  CREDIT 4000 100\n";
+    // The same key twice.
+    writeRawFile(file.path(), head + "ENTRY 1767312000000000000 \"Sale\" KEY order-1\n  DEBIT 1000 5\n  CREDIT 4000 5\n");
+    EXPECT_THROW(ledgercore::persistence::load(file.path()), ledgercore::posting::IdempotencyKeyReusedException);
+    // A "reversal" that is not the mirror.
+    writeRawFile(file.path(), head + "ENTRY 1767312000000000000 \"Undo\" REVERSES 1\n  CREDIT 1000 5\n  DEBIT 4000 5\n");
+    EXPECT_THROW(ledgercore::persistence::load(file.path()), ledgercore::posting::InvalidReversalException);
+    // A reversal of a later posting (ids are journal positions).
+    writeRawFile(file.path(), head + "ENTRY 1767312000000000000 \"Undo\" REVERSES 2\n  CREDIT 1000 100\n  DEBIT 4000 100\n");
+    EXPECT_THROW(ledgercore::persistence::load(file.path()), ledgercore::posting::UnknownPostingException);
+}
+

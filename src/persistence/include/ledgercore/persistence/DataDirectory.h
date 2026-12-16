@@ -17,6 +17,8 @@
 #include "ledgercore/formula/ComputedAccountName.h"
 #include "ledgercore/ledger/Ledger.h"
 #include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
+#include "ledgercore/posting/PostingEngine.h"
 #include "ledgercore/persistence/SessionStore.h"
 
 namespace ledgercore::persistence {
@@ -99,6 +101,15 @@ public:
     const domain::Account& addRootAccount(domain::AccountCode code, std::string name, domain::AccountType type);
     const domain::Account& addChildAccount(const domain::Account& parent, domain::AccountCode code, std::string name);
     ledger::PostingId post(const domain::JournalEntry& entry);
+
+    // posting::submit(): a posting request that may be a retry. A replay
+    // -- the same request under a key already in the ledger -- returns
+    // the earlier posting and is not logged, since it changes nothing;
+    // that posting is durable already (the ledger is never ahead of its
+    // log), including one whose success was never reported because the
+    // process stopped. Anything else is posted and logged like post(),
+    // with its metadata.
+    posting::PostingOutcome submit(const domain::JournalEntry& entry, const ledger::PostingMetadata& metadata);
     void defineAccountingPeriod(const domain::Period& period);
     void closeAccountingPeriod(const domain::Period& period);
     void defineComputedAccount(formula::ComputedAccountName name, std::string formulaSource);

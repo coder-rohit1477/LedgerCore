@@ -6,6 +6,8 @@
 //     never logged;
 //   - checkpoints rotate the files without changing the ledger, and every
 //     point at which a checkpoint can be interrupted recovers correctly;
+//   - a retried posting request is answered, not logged, before and
+//     after reopening, and reversals are kept;
 //   - inconsistent directories (a missing range of changes, a log without
 //     a snapshot, a logged change that cannot be replayed) are refused;
 //   - a torn final record is removed, and after a real write failure the
@@ -37,6 +39,11 @@
 #include "ledgercore/domain/Money.h"
 #include "ledgercore/domain/Period.h"
 #include "ledgercore/formula/ComputedAccountName.h"
+#include "ledgercore/ledger/IdempotencyKey.h"
+#include "ledgercore/ledger/PostingId.h"
+#include "ledgercore/ledger/PostingMetadata.h"
+#include "ledgercore/posting/PostingEngine.h"
+#include "ledgercore/posting/PostingExceptions.h"
 #include "ledgercore/persistence/DataDirectory.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/persistence/SessionStore.h"
@@ -443,4 +450,96 @@ TEST_F(DataDirectoryTest, AFailedLogWriteRefusesChangesUntilReopened) {
 }
 #endif
 
+// ---------------------------------------------------------------------
+// Idempotent requests and reversals
+// ---------------------------------------------------------------------
+
+class DataDirectoryRequestTest : public DataDirectoryTest {
+protected:
+    void SetUp() override {
+        DataDirectoryTest::SetUp();
+        const auto data = open();
+        data->addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+        data->addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue);
+    }
+
+    static JournalEntry sale(const DataDirectory& data, std::int64_t cents) {
+        return JournalEntry::create(day(1), "Sale",
+                                    {JournalEntryLine::debit(data.chart().findByCode(AccountCode("1000"))->id(), usd(cents)),
+                                     JournalEntryLine::credit(data.chart().findByCode(AccountCode("4000"))->id(), usd(cents))});
+    }
+
+    static ledgercore::ledger::PostingMetadata keyed(const std::string& key) {
+        ledgercore::ledger::PostingMetadata metadata;
+        metadata.idempotencyKey = ledgercore::ledger::IdempotencyKey(key);
+        return metadata;
+    }
+};
+
+TEST_F(DataDirectoryRequestTest, ARetryIsAnsweredWithoutBeingLogged) {
+    const auto data = open();
+    const auto first = data->submit(sale(*data, 500), keyed("order-1"));
+    ASSERT_FALSE(first.replayed);
+    const std::uint64_t logged = data->lastChange();
+    const auto logSize = fs::file_size(path_ / logFile(1));
+
+    const auto again = data->submit(sale(*data, 500), keyed("order-1"));
+    EXPECT_TRUE(again.replayed);
+    EXPECT_EQ(again.id, first.id);
+    EXPECT_EQ(data->lastChange(), logged);
+    EXPECT_EQ(fs::file_size(path_ / logFile(1)), logSize);
+    // A different request under the key is refused, and not logged either.
+    EXPECT_THROW(data->submit(sale(*data, 501), keyed("order-1")), ledgercore::posting::IdempotencyKeyReusedException);
+    EXPECT_EQ(data->lastChange(), logged);
+}
+
+TEST_F(DataDirectoryRequestTest, ARequestWhoseReplyWasLostIsReplayedAfterReopening) {
+    // The process stops after logging the posting, before its caller hears
+    // of it: the caller's retry, against the recovered ledger, must find
+    // the posting rather than make a second one.
+    ledgercore::ledger::PostingId id{0};
+    {
+        const auto data = open();
+        id = data->submit(sale(*data, 500), keyed("order-1")).id;
+    }
+    for (int reopen = 0; reopen < 2; ++reopen) {
+        const auto data = open();
+        const auto retry = data->submit(sale(*data, 500), keyed("order-1"));
+        EXPECT_TRUE(retry.replayed);
+        EXPECT_EQ(retry.id, id);
+        EXPECT_EQ(data->ledger().postedEntries().size(), 1u);
+        if (reopen == 0) {
+            ASSERT_TRUE(data->checkpoint());  // the second reopen reads the key from the snapshot
+        }
+    }
+}
+
+TEST_F(DataDirectoryRequestTest, ReversalsAndKeysSurviveTheLogAndACheckpoint) {
+    std::string expected;
+    {
+        const auto data = open();
+        const auto original = data->post(sale(*data, 500));
+        ledgercore::ledger::PostingMetadata reversal = keyed("refund-1");
+        reversal.reverses = original;
+        data->submit(ledgercore::posting::reversalOf(data->ledger(), original, day(2), "Refund"), reversal);
+        expected = snapshotOf(*data);
+        EXPECT_NE(expected.find("\"Refund\" KEY refund-1 REVERSES 1\n"), std::string::npos) << expected;
+    }
+    {
+        const auto data = open();  // from the log
+        EXPECT_EQ(snapshotOf(*data), expected);
+        EXPECT_EQ(data->ledger().reversalOf(ledgercore::ledger::PostingId(1)), ledgercore::ledger::PostingId(2));
+        ASSERT_TRUE(data->checkpoint());
+    }
+    const auto data = open();  // from the snapshot
+    EXPECT_EQ(snapshotOf(*data), expected);
+    ledgercore::ledger::PostingMetadata twice;
+    twice.reverses = ledgercore::ledger::PostingId(1);
+    EXPECT_THROW(data->submit(ledgercore::posting::reversalOf(data->ledger(), ledgercore::ledger::PostingId(1), day(3),
+                                                              "Twice"),
+                              twice),
+                 ledgercore::posting::PostingAlreadyReversedException);
+}
+
 } // namespace
+
