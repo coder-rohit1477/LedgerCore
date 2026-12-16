@@ -962,6 +962,77 @@ TEST(CliEndToEndTest, ScriptAndSnapshotPathsMayContainSpaces) {
 }
 
 // ---------------------------------------------------------------------
+// Idempotency keys and reversals
+// ---------------------------------------------------------------------
+
+namespace {
+
+const std::string kSaleBooks = "account create-root --code 1000 --name Cash --type asset\n"
+                               "account create-root --code 4000 --name Sales --type revenue\n"
+                               "post --date 2026-01-10 --description \"Sale\" --debit 1000:5.00 --credit 4000:5.00 "
+                               "--key order-1\n";
+
+} // namespace
+
+TEST(CliEndToEndTest, ARetriedPostIsReportedAndNotPostedTwice) {
+    const RunResult result = runScript(kSaleBooks
+                                       + "post --date 2026-01-10 --description \"Sale\" --debit 1000:5.00 --credit "
+                                         "4000:5.00 --key order-1\n"
+                                         "journal\n");
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+    EXPECT_NE(result.output.find("posted entry #1\nentry #1 was already posted with key 'order-1'; nothing changed\n"),
+              std::string::npos)
+        << result.output;
+    EXPECT_NE(result.output.find("Journal (USD): 1 entry\n#1  2026-01-10  standard  \"Sale\"  key order-1\n"),
+              std::string::npos)
+        << result.output;
+}
+
+TEST(CliEndToEndTest, TheSameKeyWithADifferentPostIsAnError) {
+    const RunResult result = runScript(kSaleBooks
+                                       + "post --date 2026-01-10 --description \"Sale\" --debit 1000:6.00 --credit "
+                                         "4000:6.00 --key order-1\n");
+    EXPECT_EQ(result.exitCode, 2) << result.output;
+    EXPECT_NE(result.output.find("error: Idempotency key 'order-1' was already used by posting #1 for a different "
+                                 "request"),
+              std::string::npos)
+        << result.output;
+}
+
+TEST(CliEndToEndTest, ReverseMirrorsAnEntryAndTheJournalLinksThem) {
+    const RunResult result = runScript(kSaleBooks + "reverse 1 --date 2026-02-01\njournal\ntrial-balance\n");
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+    EXPECT_NE(result.output.find("posted entry #2, reversing entry #1\n"), std::string::npos) << result.output;
+    EXPECT_NE(result.output.find("#1  2026-01-10  standard  \"Sale\"  key order-1  reversed by #2\n"),
+              std::string::npos)
+        << result.output;
+    EXPECT_NE(result.output.find("#2  2026-02-01  standard  \"Reversal of entry #1\"  reverses #1\n"
+                                 "  CREDIT  1000"),
+              std::string::npos)
+        << result.output;
+    EXPECT_NE(result.output.find("TOTAL                                       0.00 USD          0.00 USD"),
+              std::string::npos)
+        << result.output;
+}
+
+TEST(CliEndToEndTest, ReverseRefusesWhatCannotBeReversed) {
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"reverse 1 --date 2026-02-01\nreverse 1 --date 2026-02-02\n", "posting #2 already reversed it"},
+        {"reverse 1 --date 2026-02-01\nreverse 2 --date 2026-02-02\n", "it is itself a reversal"},
+        {"reverse 1 --date 2026-01-09\n", "cannot be dated before it"},
+        {"reverse 7 --date 2026-02-01\n", "No posting #7 to reverse"},
+        {"reverse 0 --date 2026-02-01\n", "invalid entry number: '0'"},
+        {"reverse #1 --date 2026-02-01\n", "invalid entry number: '#1'"},
+        {"reverse 99999999999999999999 --date 2026-02-01\n", "invalid entry number"},
+    };
+    for (const auto& [commands, message] : cases) {
+        const RunResult result = runScript(kSaleBooks + commands);
+        EXPECT_NE(result.exitCode, 0) << commands << result.output;
+        EXPECT_NE(result.output.find(message), std::string::npos) << commands << result.output;
+    }
+}
+
+// ---------------------------------------------------------------------
 // Data directories (--data-dir)
 // ---------------------------------------------------------------------
 
@@ -1094,3 +1165,29 @@ TEST_F(CliDataDirectoryTest, TheReplSaysWhereItsChangesGoAndWhatItRecovered) {
               std::string::npos)
         << reopened.output;
 }
+
+TEST_F(CliDataDirectoryTest, KeysAndReversalsPersistAndARetryInALaterRunIsAReplay) {
+    ASSERT_EQ(run(kAccounts
+                  + "post --date 2026-01-10 --description Sale --debit 1000:5.00 --credit 4000:5.00 --key order-1\n"
+                    "reverse 1 --date 2026-02-01 --key refund-1\n")
+                  .exitCode,
+              0);
+    // A later run -- as after a crash that lost the replies -- retries both.
+    const RunResult retried =
+        run("post --date 2026-01-10 --description Sale --debit 1000:5.00 --credit 4000:5.00 --key order-1\n"
+            "reverse 1 --date 2026-02-01 --key refund-1\n"
+            "checkpoint\n");
+    ASSERT_EQ(retried.exitCode, 0) << retried.output;
+    EXPECT_NE(retried.output.find("entry #1 was already posted with key 'order-1'; nothing changed"), std::string::npos)
+        << retried.output;
+    EXPECT_NE(retried.output.find("entry #2 was already posted with key 'refund-1'; nothing changed"), std::string::npos)
+        << retried.output;
+    // Nothing was logged by the retries: the checkpoint is of change 5.
+    EXPECT_NE(retried.output.find("checkpoint: snapshot of change 5 written"), std::string::npos) << retried.output;
+
+    const RunResult read = run("journal\n");
+    EXPECT_NE(read.output.find("2 entries"), std::string::npos) << read.output;
+    EXPECT_NE(read.output.find("key order-1  reversed by #2"), std::string::npos) << read.output;
+    EXPECT_NE(read.output.find("key refund-1  reverses #1"), std::string::npos) << read.output;
+}
+

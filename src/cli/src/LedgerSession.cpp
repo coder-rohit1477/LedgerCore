@@ -54,6 +54,14 @@ const domain::Account& LedgerSession::addChildAccount(const domain::Account& par
     return posting::addChildAccount(*chart_, *ledger_, *owned, std::move(code), std::move(name));
 }
 
+posting::PostingOutcome LedgerSession::submit(const domain::JournalEntry& entry,
+                                              const ledger::PostingMetadata& metadata) {
+    if (directory_ != nullptr) {
+        return directory_->submit(entry, metadata);
+    }
+    return posting::submit(entry, metadata, *chart_, *ledger_);
+}
+
 ledger::PostingId LedgerSession::post(const domain::JournalEntry& entry) {
     if (directory_) {
         return directory_->post(entry);

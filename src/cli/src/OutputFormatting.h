@@ -43,11 +43,13 @@ void printAccountDetail(std::ostream& out, const domain::Account& account);
 
 // "Journal (<currency>): N entries", then for each entry, in the given
 // order, a header "#<posting id>  <date>  standard|closing  \"<description>\""
-// followed by its lines in recorded order: "  DEBIT|CREDIT  <code> <name>
+// -- followed, where they apply, by "  key <idempotency key>",
+// "  reverses #<id>" and "  reversed by #<id>" (looked up in ledger) --
+// then its lines in recorded order: "  DEBIT|CREDIT  <code> <name>
 // <amount>". Account code/name come from chart (the CLI's presentation
 // concern); the entries themselves are a journalquery result.
 void printJournal(std::ostream& out, const std::vector<ledger::PostedJournalEntry>& entries,
-                  const domain::ChartOfAccounts& chart, const domain::Currency& currency);
+                  const domain::ChartOfAccounts& chart, const ledger::Ledger& ledger);
 
 // One line per accounting period, in the Ledger's own order (ascending
 // start): "<start>  <end>  open|closed", end exclusive.

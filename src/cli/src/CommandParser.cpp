@@ -158,13 +158,16 @@ ParsedCommand parseAccount(const std::vector<std::string>& tokens) {
 
 ParsedCommand parsePost(const std::vector<std::string>& tokens) {
     RawArgs args = splitRawArgs(tokens, 1);
-    rejectUnknownFlags(args, {"date", "description", "debit", "credit"});
+    rejectUnknownFlags(args, {"date", "description", "debit", "credit", "key"});
     rejectPositionals(args);
 
     ParsedCommand pc;
     pc.kind = CommandKind::Post;
     pc.date = requireSingle(args, "date");
     pc.description = requireSingle(args, "description");
+    if (hasFlag(args, "key")) {
+        pc.idempotencyKey = requireSingle(args, "key");
+    }
 
     auto debitIt = args.flags.find("debit");
     if (debitIt != args.flags.end()) {
@@ -177,6 +180,26 @@ ParsedCommand parsePost(const std::vector<std::string>& tokens) {
         for (const std::string& value : creditIt->second) {
             pc.lines.push_back(parsePostingLine(value, /*isDebit=*/false));
         }
+    }
+    return pc;
+}
+
+// reverse <entry number> --date D [--description T] [--key K]
+ParsedCommand parseReverse(const std::vector<std::string>& tokens) {
+    RawArgs args = splitRawArgs(tokens, 1);
+    rejectUnknownFlags(args, {"date", "description", "key"});
+    if (args.positionals.size() != 1) {
+        throw CliUsageError("'reverse' requires exactly one entry number (as 'journal' shows it, without '#')");
+    }
+    ParsedCommand pc;
+    pc.kind = CommandKind::Reverse;
+    pc.entryNumber = args.positionals.front();
+    pc.date = requireSingle(args, "date");
+    if (hasFlag(args, "description")) {
+        pc.description = requireSingle(args, "description");
+    }
+    if (hasFlag(args, "key")) {
+        pc.idempotencyKey = requireSingle(args, "key");
     }
     return pc;
 }
@@ -446,6 +469,9 @@ std::optional<ParsedCommand> parseLine(const std::string& line) {
     }
     if (verb == "post") {
         return parsePost(tokens);
+    }
+    if (verb == "reverse") {
+        return parseReverse(tokens);
     }
     if (verb == "trial-balance") {
         return parseTrialBalance(tokens);

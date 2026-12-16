@@ -71,6 +71,9 @@ public:
     const domain::Account& addRootAccount(domain::AccountCode code, std::string name, domain::AccountType type);
     const domain::Account& addChildAccount(const domain::Account& parent, domain::AccountCode code, std::string name);
     ledger::PostingId post(const domain::JournalEntry& entry);
+    // posting::submit(): a posting request that may be a retry (see
+    // persistence::DataDirectory::submit() for a durable session).
+    posting::PostingOutcome submit(const domain::JournalEntry& entry, const ledger::PostingMetadata& metadata);
     void defineAccountingPeriod(const domain::Period& period);
     void closeAccountingPeriod(const domain::Period& period);
     void defineComputedAccount(formula::ComputedAccountName name, std::string formulaSource);

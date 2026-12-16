@@ -18,7 +18,7 @@ public:
     explicit CliUsageError(const std::string& message) : std::runtime_error(message) {}
 };
 
-// The ten top-level verbs, plus their subcommands where they have more
+// The eleven top-level verbs, plus their subcommands where they have more
 // than one, plus the REPL/script "exit" pseudo-command.
 enum class CommandKind {
     AccountCreateRoot,
@@ -26,6 +26,7 @@ enum class CommandKind {
     AccountList,
     AccountShow,
     Post,
+    Reverse,
     TrialBalance,
     BalanceSheet,
     IncomeStatement,
@@ -70,10 +71,14 @@ struct ParsedCommand {
     std::string parentCode;  // create-child only
     bool tree = false;       // account list only
 
-    // post
+    // post (and reverse: date, description, idempotencyKey)
     std::string date;
     std::string description;
     std::vector<PostingLineArg> lines;
+    std::string idempotencyKey;  // empty: none
+
+    // reverse: the entry number (PostingId) to reverse, as typed
+    std::string entryNumber;
 
     // trial-balance / balance-sheet / income-statement / journal
     std::string asOf;

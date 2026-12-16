@@ -28,12 +28,12 @@ int runRepl(LedgerSession& session) {
                       << " replayed from the log after the snapshot of change " << directory->lastCheckpoint()
                       << ").\n";
         }
-        std::cout << "Commands: account, post, trial-balance, balance-sheet, income-statement, formula, computed, "
+        std::cout << "Commands: account, post, reverse, trial-balance, balance-sheet, income-statement, formula, computed, "
                      "close, period, journal, save, checkpoint.\n";
     } else {
         std::cout << "LedgerCore CLI -- in-memory session; state is lost when this process exits unless you "
                      "'save' it first.\n";
-        std::cout << "Commands: account, post, trial-balance, balance-sheet, income-statement, formula, computed, "
+        std::cout << "Commands: account, post, reverse, trial-balance, balance-sheet, income-statement, formula, computed, "
                      "close, period, journal, save, load.\n";
     }
     std::cout << "Type 'exit' or 'quit' to leave, or send EOF (Ctrl-D).\n";

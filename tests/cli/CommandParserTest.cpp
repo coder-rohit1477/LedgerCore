@@ -290,6 +290,44 @@ TEST(CommandParserTest, JournalRejectsContradictoryMissingOrUnknownArguments) {
     EXPECT_THROW(parseLine("journal 1000"), CliUsageError);
 }
 
+TEST(CommandParserTest, PostTakesAnOptionalIdempotencyKey) {
+    const auto keyed = parseLine("post --date 2026-01-01 --description Sale --debit 1000:5 --credit 4000:5 --key order-1");
+    ASSERT_TRUE(keyed.has_value());
+    EXPECT_EQ(keyed->kind, CommandKind::Post);
+    EXPECT_EQ(keyed->idempotencyKey, "order-1");
+    EXPECT_TRUE(parseLine("post --date 2026-01-01 --description Sale --debit 1000:5 --credit 4000:5")
+                    ->idempotencyKey.empty());
+    EXPECT_THROW(parseLine("post --date 2026-01-01 --description Sale --debit 1000:5 --credit 4000:5 --key"),
+                 CliUsageError);
+    EXPECT_THROW(parseLine("post --date 2026-01-01 --description Sale --debit 1000:5 --credit 4000:5 --key a --key b"),
+                 CliUsageError);
+}
+
+TEST(CommandParserTest, ValidReverseCommands) {
+    const auto plain = parseLine("reverse 12 --date 2026-02-01");
+    ASSERT_TRUE(plain.has_value());
+    EXPECT_EQ(plain->kind, CommandKind::Reverse);
+    EXPECT_EQ(plain->entryNumber, "12");
+    EXPECT_EQ(plain->date, "2026-02-01");
+    EXPECT_TRUE(plain->description.empty());
+    EXPECT_TRUE(plain->idempotencyKey.empty());
+
+    const auto full = parseLine("reverse --key refund-7 --description \"Wrong customer\" 12 --date 2026-02-01");
+    ASSERT_TRUE(full.has_value());
+    EXPECT_EQ(full->entryNumber, "12");
+    EXPECT_EQ(full->description, "Wrong customer");
+    EXPECT_EQ(full->idempotencyKey, "refund-7");
+}
+
+TEST(CommandParserTest, ReverseRejectsMissingExtraOrUnknownArguments) {
+    EXPECT_THROW(parseLine("reverse"), CliUsageError);
+    EXPECT_THROW(parseLine("reverse 12"), CliUsageError);                       // no --date
+    EXPECT_THROW(parseLine("reverse --date 2026-02-01"), CliUsageError);         // no entry
+    EXPECT_THROW(parseLine("reverse 12 13 --date 2026-02-01"), CliUsageError);   // two entries
+    EXPECT_THROW(parseLine("reverse 12 --date 2026-02-01 --debit 1000:5"), CliUsageError);
+    EXPECT_THROW(parseLine("reverse 12 --date 2026-02-01 --date 2026-02-02"), CliUsageError);
+}
+
 TEST(CommandParserTest, RandomCommandLinesEitherParseOrRaiseUsageErrors) {
     // Fuzz smoke for the CLI grammar: seeded random token soup built from
     // real verbs, flags, and junk. parseLine() may only succeed or throw
@@ -297,7 +335,7 @@ TEST(CommandParserTest, RandomCommandLinesEitherParseOrRaiseUsageErrors) {
     const std::vector<std::string> pieces = {
         "account", "create-root", "create-child", "list", "show", "post", "trial-balance", "balance-sheet",
         "income-statement", "formula", "eval", "computed", "define", "close", "period", "create", "journal",
-        "save", "load", "exit", "--code", "--name", "--type", "--parent", "--date", "--description", "--debit",
+        "save", "load", "exit", "reverse", "checkpoint", "--key", "12", "--code", "--name", "--type", "--parent", "--date", "--description", "--debit",
         "--credit", "--as-of", "--from", "--to", "--formula", "--retained-earnings", "--start", "--end", "--account",
         "--standard", "--closing", "--tree", "--", "-", "\"", "\"quoted value\"", "1000:5.00", "2026-01-01", "#1000",
         "x", ":", "", "--bogus"};
