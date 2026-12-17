@@ -6,15 +6,15 @@ A modular C++17 double-entry accounting engine built around exact monetary arith
 
 ## 1. Overview
 
-LedgerCore is a from-scratch double-entry bookkeeping engine: a Chart of Accounts, balanced Journal Entries, a Ledger, a Posting Engine, Trial Balance snapshots (cumulative, as-of, and period-scoped), a small formula language for computed accounts, and Balance Sheet / Income Statement reporting — plus a text snapshot format for saving and reloading a session, and a command-line interface (`ledgercore`) that drives all of it.
+LedgerCore is a from-scratch double-entry bookkeeping engine: a Chart of Accounts, balanced Journal Entries, a Ledger, a Posting Engine, Trial Balance snapshots (cumulative, as-of, and period-scoped), a small formula language for computed accounts, and Balance Sheet / Income Statement reporting — plus a text snapshot format for saving and reloading a session, and two front ends that drive it: a command-line interface (`ledgercore`) and an optional HTTP/JSON server (`ledgercore-server`).
 
 It was designed as a reusable accounting *engine* rather than a single application: every accounting fact — an account, a journal entry, a posted balance, a report line — has exactly one authoritative representation and exactly one place where the rules governing it are enforced. Normal-balance sign conventions, balance checks, and overflow handling each exist in one location and are reused everywhere they're needed, rather than being re-derived per module.
 
-The domain/ledger/posting/trialbalance/formula/computed/reporting core has no dependency on any presentation or storage layer. Two thin layers sit on top of it: `persistence` (save/load of a whole session to a versioned text snapshot, and data directories that make every change durable as it is made, through a write-ahead log) and `cli` (an interactive REPL and a `--script` batch mode). There is no network interface or server.
+The domain/ledger/posting/trialbalance/formula/computed/reporting core has no dependency on any presentation or storage layer. Three layers sit on top of it: `persistence` (save/load of a whole session to a versioned text snapshot, and data directories that make every change durable as it is made, through a write-ahead log), `cli` (an interactive REPL and a `--script` batch mode), and the HTTP/JSON server (`ledgercore-server`, built with `LEDGERCORE_BUILD_SERVER=ON`), which serves one ledger to many concurrent clients, binds to loopback (`127.0.0.1`) by default, and requires an `Idempotency-Key` header on every posting and reversal.
 
 This is a systems-design and testing-focused portfolio project. It is **not** production banking or accounting software, and makes no claim to regulatory compliance, multi-currency conversion, tax handling, or any other capability real accounting software would require.
 
-**Status:** version 1.1.0 (git tag `v1.1.0`). 1.1.0 adds the installable, exported CMake package — `find_package(LedgerCore CONFIG REQUIRED)` and `LedgerCore::ledgercore` ([Using LedgerCore as a Library](#using-ledgercore-as-a-library)) — with no change to engine behaviour, public APIs, or the snapshot format. Released under the [MIT License](LICENSE). The public engine APIs, the CLI command set, and the snapshot formats `v1`–`v3` are considered stable as of 1.0. To see the whole system in a few minutes, build it and run the [demo walkthrough](#11-demo-walkthrough).
+**Status:** latest release: version 1.1.0 (git tag `v1.1.0`). 1.1.0 adds the installable, exported CMake package — `find_package(LedgerCore CONFIG REQUIRED)` and `LedgerCore::ledgercore` ([Using LedgerCore as a Library](#using-ledgercore-as-a-library)) — with no change to engine behaviour, public APIs, or the snapshot format. `main` has unreleased changes since that tag: the HTTP/JSON server (`ledgercore-server`), snapshot formats `v4` and `v5` (not yet declared stable), and the deprecation of `PostedJournalEntry::postedAt()`. Released under the [MIT License](LICENSE). The public engine APIs, the CLI command set, and the snapshot formats `v1`–`v3` are considered stable as of 1.0. To see the whole system in a few minutes, build it and run the [demo walkthrough](#11-demo-walkthrough).
 
 ## 2. Engineering Highlights
 
@@ -176,7 +176,15 @@ Earlier measurements of larger workloads (one machine — Apple M5, 16 GB, Apple
 Modules form strict layers; each one depends only on modules in lower rows (arrows may skip rows), and every module also uses `domain` directly:
 
 ```
- cli            the ledgercore executable: REPL / --script, parsing, formatting
+ cli · server
+  │   cli          ─► persistence, reporting, closing, journalquery, textinput
+  │                   (the ledgercore executable: REPL / --script, parsing, formatting)
+  │   server       ─► service, textinput, trialbalance
+  │                   (optional: the HTTP/JSON API and the ledgercore-server executable)
+  │
+ service · textinput
+  │   service      ─► persistence, closing (a data directory shared safely between threads)
+  │   textinput    ─► persistence         (text input both front ends parse the same way)
   │
  persistence    snapshots, write-ahead log, data directories ─► posting, computed
   │
@@ -771,6 +779,9 @@ LedgerCore/
 │   ├── closing/
 │   ├── journalquery/
 │   ├── persistence/
+│   ├── service/
+│   ├── textinput/
+│   ├── server/           (optional: LEDGERCORE_BUILD_SERVER)
 │   └── cli/
 ├── tests/
 │   ├── domain/
@@ -783,6 +794,8 @@ LedgerCore/
 │   ├── closing/
 │   ├── journalquery/
 │   ├── persistence/
+│   ├── service/
+│   ├── server/
 │   ├── exceptionsafety/
 │   ├── cli/
 │   ├── package/
@@ -813,7 +826,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 - **One currency per ledger.** Cross-currency arithmetic is rejected, and there is no currency conversion.
 - **Final-state persistence, not a full audit log.** Snapshots record when each posting was recorded, but each accounting period only in its current state, not when it was locked.
 - **Accounting periods cannot be reopened** (`Open → Closed` is one-way).
-- **One process per data directory.** A data directory is locked while open; there is no concurrent access, replication, or log shipping. The log is compacted only by an explicit `checkpoint`.
+- **One process per data directory.** A data directory is locked while open, so only one process can use it at a time (many clients can share it through that process, e.g. `ledgercore-server`); there is no replication or log shipping. The log is compacted only by an explicit `checkpoint`.
 - **At most 1,000 closing entries per ledger.** Closing validation replays history, and the cap bounds that cost; it is a limit, not an incremental algorithm.
 - **Memory is not bounded.** The resource limits bound recursion and time, not input size (see [Resource Limits](#resource-limits-and-complexity)).
 - **Static libraries only, no prebuilt binaries.** LedgerCore is built from source with CMake; there is no shared-library build option and no package-manager (vcpkg/Conan) recipe.
@@ -822,7 +835,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 ## 15. Current Status
 
-Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), and the `ledgercore` CLI.
+Latest release: version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). `main` has unreleased changes since that tag: the HTTP/JSON server (`ledgercore-server`), snapshot formats `v4` and `v5` (not yet declared stable), and the deprecation of `PostedJournalEntry::postedAt()`. Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), the `ledgercore` CLI, and the `ledgercore-server` HTTP/JSON service.
 
 - 943 tests (with the server), all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
