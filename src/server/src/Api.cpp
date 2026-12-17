@@ -239,6 +239,25 @@ const char* typeName(domain::AccountType type) {
     return "unknown";
 }
 
+// A recorded time as fixed-width RFC 3339 UTC with microseconds
+// ("2026-12-17T10:11:12.123456Z"): every value the same shape, so they
+// sort as strings. (formatUtc() shortens whole seconds and midnights.)
+std::string recordedTime(std::chrono::system_clock::time_point instant) {
+    using std::chrono::microseconds;
+    using std::chrono::seconds;
+    const microseconds sinceEpoch = std::chrono::floor<microseconds>(instant.time_since_epoch());
+    const seconds wholeSeconds = std::chrono::floor<seconds>(sinceEpoch);
+    std::string text = domain::formatUtc(std::chrono::system_clock::time_point{
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(wholeSeconds)});
+    if (text.size() == 10) {  // "YYYY-MM-DD": midnight
+        text += "T00:00:00";
+    } else {
+        text.pop_back();  // the 'Z'
+    }
+    const std::string micros = std::to_string((sinceEpoch - wholeSeconds).count());
+    return text + "." + std::string(6 - micros.size(), '0') + micros + "Z";
+}
+
 std::string amount(const domain::Money& money) {
     return textinput::formatAmount(money);
 }
@@ -300,9 +319,10 @@ json entryJson(const ledger::PostedJournalEntry& posted, const service::LedgerSe
         {"kind", entry.isClosing() ? "closing" : "standard"},
         {"lines", std::move(lines)},
     };
-    // Not postedAt(): it is the time the entry was applied in this
-    // process, not part of the durable record, so it would change across
-    // a restart.
+    // When the ledger recorded it (durable: the same after a restart), or
+    // null if unknown -- an entry saved before LedgerCore recorded times.
+    const std::optional<std::chrono::system_clock::time_point>& recordedAt = posted.recordedAt();
+    result["recorded_at"] = recordedAt ? json(recordedTime(*recordedAt)) : json(nullptr);
     if (const std::optional<ledger::IdempotencyKey>& key = posted.idempotencyKey()) {
         result["idempotency_key"] = key->value();
     }

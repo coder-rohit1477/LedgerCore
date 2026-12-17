@@ -1,5 +1,6 @@
 #include "LedgerSession.h"
 
+#include <chrono>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -54,19 +55,28 @@ const domain::Account& LedgerSession::addChildAccount(const domain::Account& par
     return posting::addChildAccount(*chart_, *ledger_, *owned, std::move(code), std::move(name));
 }
 
+// An in-memory session records the time of each new posting as a data
+// directory does (see DataDirectory::submit()), so a saved session keeps
+// it. A replayed request keeps its original time: posting::submit()
+// matches on the entry and reverses, not on recordedAt.
+ledger::PostingMetadata LedgerSession::recordedNow(ledger::PostingMetadata metadata) const {
+    metadata.recordedAt = ledger_->nextRecordedAt(std::chrono::system_clock::now());
+    return metadata;
+}
+
 posting::PostingOutcome LedgerSession::submit(const domain::JournalEntry& entry,
                                               const ledger::PostingMetadata& metadata) {
     if (directory_ != nullptr) {
-        return directory_->submit(entry, metadata);
+        return directory_->submit(entry, metadata);  // records the time itself
     }
-    return posting::submit(entry, metadata, *chart_, *ledger_);
+    return posting::submit(entry, recordedNow(metadata), *chart_, *ledger_);
 }
 
 ledger::PostingId LedgerSession::post(const domain::JournalEntry& entry) {
     if (directory_) {
         return directory_->post(entry);
     }
-    return posting::post(entry, *chart_, *ledger_);
+    return posting::post(entry, recordedNow(ledger::PostingMetadata{}), *chart_, *ledger_);
 }
 
 void LedgerSession::defineAccountingPeriod(const domain::Period& period) {

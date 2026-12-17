@@ -50,7 +50,11 @@ struct LoadedSession {
 
 // Writes a complete, deterministic snapshot of chart/ledger/computedAccounts
 // to path. The header is the lowest format version that can represent the
-// session: "v3" if the ledger defines any accounting period (one PERIOD
+// session: "v5" if any posting has a recorded time (an AT <ns> field
+// ending its ENTRY or CLOSING record; see PostingMetadata::recordedAt),
+// else "v4" if any has an idempotency key or reverses another (KEY <key>
+// and REVERSES <id> fields), else "v3" if the ledger defines any
+// accounting period (one PERIOD
 // <start-ns> <end-ns> OPEN|CLOSED record each, ordered by start, written
 // after every journal entry), else "v2" if it contains a closing entry
 // (domain::JournalEntryKind::Closing, written as a CLOSING record -- same
@@ -62,8 +66,9 @@ struct LoadedSession {
 // the tree), ledger.postedEntries() in their exact original order (never
 // re-sorted), and computedAccounts.definitions() in insertion order.
 // Ledger cached balances, TrialBalance/BalanceSheet/IncomeStatement,
-// PostingId, PostedJournalEntry::postedAt(), and AccountId numeric values
-// are never written -- see the class-level rationale in this header and in
+// PostingId, the deprecated PostedJournalEntry::postedAt() (the recorded
+// time, recordedAt(), is written), and AccountId numeric values are never
+// written -- see the class-level rationale in this header and in
 // SessionStore.cpp.
 //
 // The write is atomic and durable: a temporary file <path>.tmp in the

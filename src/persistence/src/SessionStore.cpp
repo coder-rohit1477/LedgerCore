@@ -62,7 +62,8 @@ constexpr int kFormatVersionV1 = 1;
 constexpr int kFormatVersionWithClosing = 2;
 constexpr int kFormatVersionWithPeriods = 3;
 constexpr int kFormatVersionWithMetadata = 4;
-constexpr int kLatestFormatVersion = kFormatVersionWithMetadata;
+constexpr int kFormatVersionWithRecordedTime = 5;
+constexpr int kLatestFormatVersion = kFormatVersionWithRecordedTime;
 constexpr char kHeaderPrefix[] = "LEDGERCORE-SNAPSHOT v";
 
 // ---------------------------------------------------------------------
@@ -349,6 +350,14 @@ std::string encodeJournalEntry(const domain::JournalEntry& entry, const ledger::
     if (metadata.reverses.has_value()) {
         record += " REVERSES " + std::to_string(metadata.reverses->value());
     }
+    if (const std::optional<std::chrono::system_clock::time_point>& recordedAt = metadata.recordedAt) {
+        if (!isSupportedDate(*recordedAt)) {
+            throw PersistenceException("JournalEntry \"" + entry.description()
+                                        + "\" has a recorded time outside the supported range "
+                                          "[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)");
+        }
+        record += " AT " + std::to_string(nanosSinceEpoch(*recordedAt));
+    }
     record += '\n';
     for (const domain::JournalEntryLine& line : entry.lines()) {
         const domain::Account* account = chart.findById(line.accountId());
@@ -390,11 +399,14 @@ void writeSnapshot(std::ostream& out, const domain::ChartOfAccounts& chart, cons
                    const computed::ComputedAccountRegistry& computedAccounts) {
     bool hasClosingEntry = false;
     bool hasMetadata = false;
+    bool hasRecordedTime = false;
     for (const ledger::PostedJournalEntry& posted : ledger.postedEntries()) {
         hasClosingEntry = hasClosingEntry || posted.entry().isClosing();
         hasMetadata = hasMetadata || posted.idempotencyKey().has_value() || posted.reverses().has_value();
+        hasRecordedTime = hasRecordedTime || posted.recordedAt().has_value();
     }
-    const int version = hasMetadata                         ? kFormatVersionWithMetadata
+    const int version = hasRecordedTime                     ? kFormatVersionWithRecordedTime
+                        : hasMetadata                       ? kFormatVersionWithMetadata
                         : !ledger.accountingPeriods().empty() ? kFormatVersionWithPeriods
                         : hasClosingEntry                   ? kFormatVersionWithClosing
                                                             : kFormatVersionV1;
@@ -586,8 +598,9 @@ domain::Currency readCurrency(const std::vector<std::string>& lines, std::size_t
     return domain::Currency(currencyTokens[1]);
 }
 
-// tokens[3...] of an ENTRY or CLOSING record: [KEY <key>] [REVERSES <id>],
-// in that order. Strict, so each posting has exactly one encoding.
+// tokens[3...] of an ENTRY or CLOSING record: [KEY <key>] [REVERSES <id>]
+// [AT <nanoseconds>], in that order. Strict, so each posting has exactly
+// one encoding. AT (the recorded time) requires v5; the others v4.
 ledger::PostingMetadata parsePostingMetadata(const std::vector<std::string>& tokens, std::size_t lineNumber,
                                              std::int64_t version) {
     ledger::PostingMetadata metadata;
@@ -613,9 +626,24 @@ ledger::PostingMetadata parsePostingMetadata(const std::vector<std::string>& tok
         metadata.reverses = ledger::PostingId(static_cast<std::uint64_t>(id));
         i += 2;
     }
+    if (i < tokens.size() && tokens[i] == "AT" && i + 1 < tokens.size()) {
+        if (version < kFormatVersionWithRecordedTime) {
+            throw PersistenceFormatException(where + " has a recorded time, which requires snapshot format v5");
+        }
+        const std::int64_t nanos = parseInt64Field(tokens[i + 1], "AT recorded time", lineNumber);
+        if (nanos < kMinSupportedNanos || nanos >= kEndOfSupportedNanos) {
+            throw PersistenceFormatException("AT recorded time " + tokens[i + 1] + " at line "
+                                              + std::to_string(lineNumber)
+                                              + " is outside the supported range "
+                                                "[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)");
+        }
+        metadata.recordedAt = timePointFromNanos(nanos, "AT recorded time", lineNumber);
+        i += 2;
+    }
     if (i != tokens.size()) {
         throw PersistenceFormatException("malformed " + where
-                                          + ": expected at most KEY <key> then REVERSES <posting id>");
+                                          + ": expected at most KEY <key>, then REVERSES <posting id>, then AT "
+                                            "<recorded time>");
     }
     return metadata;
 }

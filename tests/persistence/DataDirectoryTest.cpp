@@ -23,8 +23,10 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -476,6 +478,87 @@ protected:
     }
 };
 
+// A clock a test can set -- including backwards.
+class SteppedClock {
+public:
+    explicit SteppedClock(std::chrono::system_clock::time_point start) : now_(std::make_shared<Time>(start)) {}
+    DataDirectory::Clock clock() const {
+        const std::shared_ptr<Time> now = now_;
+        return [now] { return *now; };
+    }
+    void set(std::chrono::system_clock::time_point t) { *now_ = t; }
+
+private:
+    using Time = std::chrono::system_clock::time_point;
+    std::shared_ptr<Time> now_;
+};
+
+std::chrono::system_clock::time_point micros(std::int64_t n) {
+    return std::chrono::system_clock::time_point{} +
+           std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::microseconds(n));
+}
+
+constexpr std::int64_t kNowMicros = 1781000000000000;  // 2026-06-09
+
+// Each posting is recorded at the directory's clock, read once before the
+// record is logged; the log, a checkpoint, and a reopen all reproduce it
+// exactly, and the clock stepping back cannot make times go backwards.
+TEST_F(DataDirectoryRequestTest, EveryPostingIsRecordedAtTheClocksTimeDurably) {
+    SteppedClock clock(micros(kNowMicros));
+    std::vector<std::optional<std::chrono::system_clock::time_point>> recorded;
+    {
+        const auto data = DataDirectory::open(path_, Currency("USD"), clock.clock());
+        data->post(sale(*data, 100));
+        clock.set(micros(kNowMicros + 10));
+        data->submit(sale(*data, 200), keyed("order-1"));
+        clock.set(micros(kNowMicros - 3600'000'000LL));  // an hour back: an NTP step
+        data->post(sale(*data, 300));
+        for (const auto& posted : data->ledger().postedEntries()) {
+            recorded.push_back(posted.recordedAt());
+        }
+    }
+    const std::vector<std::optional<std::chrono::system_clock::time_point>> expected{
+        micros(kNowMicros), micros(kNowMicros + 10), micros(kNowMicros + 11)};
+    EXPECT_EQ(recorded, expected);
+
+    for (int reopen = 0; reopen < 2; ++reopen) {
+        const auto data = open();  // first from the log, then from the checkpoint
+        std::vector<std::optional<std::chrono::system_clock::time_point>> reloaded;
+        for (const auto& posted : data->ledger().postedEntries()) {
+            reloaded.push_back(posted.recordedAt());
+        }
+        EXPECT_EQ(reloaded, expected) << "reopen " << reopen;
+        EXPECT_EQ(data->ledger().latestRecordedAt(), micros(kNowMicros + 11));
+        if (reopen == 0) {
+            ASSERT_TRUE(data->checkpoint());
+        }
+    }
+}
+
+// A retry is answered with the original posting, original time included,
+// however much later it comes.
+TEST_F(DataDirectoryRequestTest, ARetryKeepsTheOriginalRecordedTime) {
+    SteppedClock clock(micros(kNowMicros));
+    const auto data = DataDirectory::open(path_, Currency("USD"), clock.clock());
+    const auto first = data->submit(sale(*data, 500), keyed("order-1"));
+    clock.set(micros(kNowMicros + 86'400'000'000LL));
+    const auto retry = data->submit(sale(*data, 500), keyed("order-1"));
+    EXPECT_TRUE(retry.replayed);
+    EXPECT_EQ(data->ledger().findPosting(first.id)->recordedAt(), micros(kNowMicros));
+}
+
+// When the directory recorded a change is the directory's to say.
+TEST_F(DataDirectoryRequestTest, ACallerCannotChooseTheRecordedTime) {
+    const auto data = open();
+    const std::uint64_t before = data->lastChange();
+    ledgercore::ledger::PostingMetadata backdated = keyed("order-1");
+    backdated.recordedAt = micros(kNowMicros);
+    EXPECT_THROW(data->submit(sale(*data, 500), backdated), std::invalid_argument);
+    EXPECT_EQ(data->lastChange(), before);
+    EXPECT_TRUE(data->ledger().postedEntries().empty());
+    EXPECT_FALSE(data->submit(sale(*data, 500), keyed("order-1")).replayed);  // the key was not used up
+}
+
 TEST_F(DataDirectoryRequestTest, ARetryIsAnsweredWithoutBeingLogged) {
     const auto data = open();
     const auto first = data->submit(sale(*data, 500), keyed("order-1"));
@@ -523,7 +606,10 @@ TEST_F(DataDirectoryRequestTest, ReversalsAndKeysSurviveTheLogAndACheckpoint) {
         reversal.reverses = original;
         data->submit(ledgercore::posting::reversalOf(data->ledger(), original, day(2), "Refund"), reversal);
         expected = snapshotOf(*data);
-        EXPECT_NE(expected.find("\"Refund\" KEY refund-1 REVERSES 1\n"), std::string::npos) << expected;
+        // Every posting is recorded with its time (AT), so the snapshot
+        // comparisons below check that times survive the log and a
+        // checkpoint exactly too.
+        EXPECT_NE(expected.find("\"Refund\" KEY refund-1 REVERSES 1 AT "), std::string::npos) << expected;
     }
     {
         const auto data = open();  // from the log

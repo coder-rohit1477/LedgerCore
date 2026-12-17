@@ -179,10 +179,25 @@ PostingId Ledger::commit(domain::JournalEntry&& entry,
     if (entry.isClosing()) {
         ++closingEntryCount_;
     }
+    if (metadata.recordedAt.has_value()) {
+        latestRecordedAt_ = metadata.recordedAt;  // prepare() checked it is not earlier
+    }
     postedEntries_.push_back(
         PostedJournalEntry(id, std::move(entry), std::chrono::system_clock::now(), std::move(metadata)));
     ++revision_;
     return id;
+}
+
+std::chrono::system_clock::time_point Ledger::nextRecordedAt(std::chrono::system_clock::time_point now) const {
+    using std::chrono::microseconds;
+    const std::chrono::system_clock::time_point truncated{
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::floor<microseconds>(now.time_since_epoch()))};
+    if (const std::optional<std::chrono::system_clock::time_point>& latest = latestRecordedAt_) {
+        const std::chrono::system_clock::time_point next = *latest + microseconds(1);
+        return truncated < next ? next : truncated;
+    }
+    return truncated;
 }
 
 } // namespace ledgercore::ledger

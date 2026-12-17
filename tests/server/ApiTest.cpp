@@ -5,7 +5,9 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -240,8 +242,15 @@ TEST_F(ApiTest, AnEntryIsPostedOnceAndARetryReplaysIt) {
                                                     json{{"account", "4000"}, {"credit", "12.50"}}}));
     EXPECT_FALSE(first.body.contains("reverses"));
     EXPECT_FALSE(first.body.contains("reversed_by"));
+    // When the ledger recorded it: fixed-width RFC 3339 UTC, microseconds.
+    const std::string recordedAt = first.body.at("recorded_at").get<std::string>();
+    EXPECT_EQ(recordedAt.size(), std::string("2026-12-17T10:11:12.123456Z").size()) << recordedAt;
+    EXPECT_EQ(recordedAt[10], 'T') << recordedAt;
+    EXPECT_EQ(recordedAt[19], '.') << recordedAt;
+    EXPECT_EQ(recordedAt.back(), 'Z') << recordedAt;
 
-    // The client did not hear back and retries: the same entry, not a new one.
+    // The client did not hear back and retries: the same entry (recorded
+    // time included), not a new one.
     const Result retry = post("/v1/entries", saleBody("2026-03-01", "12.50"), "order-1");
     EXPECT_EQ(retry.status, 200);
     EXPECT_EQ(retry.header("Idempotent-Replayed"), "true");
@@ -480,6 +489,33 @@ TEST_F(ApiTest, TextRoundTripsExactlyThroughTheLedgerAndARestart) {
     EXPECT_EQ(get("/v1/accounts/1000").body.at("name"), name);
     EXPECT_EQ(get("/v1/entries/1").body, posted.body);
     EXPECT_EQ(post("/v1/entries", saleBody("2026-03-01", "1.00", description), "k").status, 200);  // still a replay
+}
+
+// recorded_at is fixed-width at the edges formatUtc() shortens -- midnight
+// and whole seconds -- so values always sort as strings.
+TEST_F(ApiTest, RecordedTimesAreFixedWidthEvenAtMidnightAndOnWholeSeconds) {
+    api_.reset();
+    service_.reset();
+    auto now = std::make_shared<std::chrono::system_clock::time_point>();
+    const auto at = [](std::int64_t seconds) {
+        return std::chrono::system_clock::time_point{} + std::chrono::seconds(seconds);
+    };
+    *now = at(1780963200);  // 2026-06-09T00:00:00Z
+    service_ = std::make_unique<LedgerService>(
+        DataDirectory::open(root_ / "clocked", Currency("USD"), [now] { return *now; }));
+    api_ = std::make_unique<Api>(*service_);
+    addStandardAccounts();
+
+    std::vector<std::string> recorded;
+    for (const std::int64_t seconds : {1780963200LL, 1780963200LL, 1781000000LL}) {
+        *now = at(seconds);
+        const Result posted =
+            post("/v1/entries", saleBody("2026-06-09", "1.00"), "k" + std::to_string(recorded.size()));
+        ASSERT_EQ(posted.status, 201) << posted.body.dump();
+        recorded.push_back(posted.body.at("recorded_at").get<std::string>());
+    }
+    EXPECT_EQ(recorded, (std::vector<std::string>{"2026-06-09T00:00:00.000000Z", "2026-06-09T00:00:00.000001Z",
+                                                  "2026-06-09T10:13:20.000000Z"}));
 }
 
 #ifndef _WIN32

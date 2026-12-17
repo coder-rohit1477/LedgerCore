@@ -27,9 +27,10 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Persistence through the front door.** Loading a snapshot rebuilds the session by replaying every journal entry through `posting::post`, so a hand-edited file is held to exactly the rules live callers are; a failed load never yields a partial session.
 - **Crash-safe data directories.** With `--data-dir`, every change is checked without being made, appended to a write-ahead log and synced to stable storage, and only then made — so a change is reported only once it would survive a crash or power loss, and a rejected change is never logged. Each log record has separate header and payload CRC32C checksums, so a torn final record (a change never reported as made) is told apart from corruption; checkpoints swap in a new snapshot and an empty log, and are safe to interrupt at every step. An end-to-end test drives the real CLI and `SIGKILL`s it 25 times, mid-command and mid-checkpoint, checking that every acknowledged change survives; `strace` in CI checks that every append is synced.
 - **Exactly-once postings: idempotency keys and reversals.** A posting request may carry an idempotency key: retrying it — after a timeout, a lost reply, or a crash — returns the original entry instead of posting twice, and the same key with a *different* request is refused rather than silently answered. A retry is answered without being logged, since it changes nothing. A second crash test retries every post whose reply a `SIGKILL` cut off — deliberately covering a request lost before it arrived, a reply lost after the post was logged, and kills at random points — and requires *every* entry sent to be in the journal exactly once. Posted entries are never edited: a correction is a reversal, the exact mirror of the original, linked to it, reversible at most once, and — like every other rule — re-checked when a snapshot or log is replayed.
+- **Durable transaction time.** Every posting records when the ledger recorded it, besides its business date: the question an audit asks of a backdated entry. The time is read once, before the change is logged, and logged with it, so a crash and replay reproduce it exactly; it never goes backwards (an NTP step back still yields strictly increasing times, and the engine refuses an earlier one even from a hand-edited file); and it is truncated to microseconds, which every platform's clock represents exactly, so a directory written on Linux loads on macOS. Entries saved before this have an unknown time, never an invented one.
 - **A concurrent HTTP/JSON service.** `ledgercore-server` serves the ledger to many clients at once. Changes are serialized (a ledger needs one order of postings); reads run in parallel and never wait for a sync, because the exclusive lock covers only the in-memory step after a change is durable. Postings require an `Idempotency-Key`, so every client retry is safe; amounts are exact decimal strings, and unknown fields, unknown query parameters, and JSON numbers for money are rejected rather than ignored. Everything is bounded (worker threads, queued connections, body size, timeouts), it binds to loopback by default, and a failed log write takes it out of service (503) until a restart recovers. ThreadSanitizer runs the whole suite in CI, including clients racing to post the same keys over real sockets; removing any one lock makes it fail. An end-to-end test `SIGKILL`s the real server four times while clients post and retry, restarting it on the same port: every key ends up posted exactly once, as the entry its client was told about — including the requests whose entry was durable but whose reply the kill cut off, which the retry gets back as a replay (and which, without keys, become duplicates: that mutation fails the test).
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 934 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 943 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
@@ -79,6 +80,7 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - A `commit` that fails on allocation leaves both the Ledger and the `PreparedPosting` intact, so the same commit can be retried
 - Idempotency keys (`ledger::IdempotencyKey`, 1–128 characters of `A-Z a-z 0-9 - _ . :`): `posting::submit` posts a request at most once — the same key with the same request (entry and reversal link) returns the earlier `PostingId` as a replay and changes nothing, even if the request would now be rejected (e.g. its period has since closed); the same key with a different request throws `IdempotencyKeyReusedException`. A rejected request does not use its key up. Keys never expire: the ledger keeps every posting anyway, and a late retry posting twice would cost far more than one key per entry
 - Reversals: posted entries are never edited or deleted. `posting::reversalOf` builds the mirror of a posting (same lines, same order, each on the other side), posted with `PostingMetadata::reverses` set; `prepare` requires the original to exist, not be reversed already, and be neither a closing entry nor a reversal, and the reversal to be its exact mirror dated no earlier — so a posting and its reversal always net to zero. A reversal may be dated in a later open period, which is how an entry in a closed period is corrected
+- Recorded times: `PostingMetadata::recordedAt` is when the ledger recorded a posting (transaction time), as opposed to the entry's business `date`. The engine records exactly what it is given and never reads a clock; front ends stamp it with `Ledger::nextRecordedAt(now)` — the clock truncated to microseconds, but strictly after the latest recorded time — and `prepare` refuses a time earlier than `Ledger::latestRecordedAt()`. `PostedJournalEntry::recordedAt()` is `std::nullopt` when unknown; the old `postedAt()` (the time the object was created in the current process, so not durable) is deprecated
 - `Ledger::findPosting`, `findByIdempotencyKey`, and `reversalOf` answer in O(1); the key and reversal indexes are updated inside `commit`'s strong exception guarantee
 
 ### Trial Balance
@@ -129,13 +131,13 @@ Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` 
 - Results keep the Ledger's posting order and are lifetime-safe copies; querying is read-only — see [§7](#journal-history-queries-1)
 
 ### Persistence
-- Versioned, deterministic, line-oriented text snapshot: `LEDGERCORE-SNAPSHOT v1`, `v2` when it contains a closing entry, `v3` when it defines accounting periods, `v4` when a posting has an idempotency key or reverses another — always the lowest version that can represent the session
+- Versioned, deterministic, line-oriented text snapshot: `LEDGERCORE-SNAPSHOT v1`, `v2` when it contains a closing entry, `v3` when it defines accounting periods, `v4` when a posting has an idempotency key or reverses another, `v5` when a posting has a recorded time — always the lowest version that can represent the session
 - AccountCode is the persisted account identity; AccountIds are regenerated on load
 - Money written as exact integer minor units; strings quoted and escaped
 - Journal entries are replayed on load through `JournalEntry::create` / `createClosing` and `posting::post` — never written into a Ledger directly
 - Closing entries are written as `CLOSING` records (same layout as `ENTRY`) under a `v2` header; a snapshot without closing entries is still written byte-for-byte as `v1`
 - Accounting periods are written as `PERIOD <start-ns> <end-ns> OPEN|CLOSED` records under a `v3` header, after every journal entry
-- Posting metadata is written at the end of an `ENTRY`/`CLOSING` line as `KEY <key>` then `REVERSES <posting id>` under a `v4` header; a posting id is the entry's position in the journal, which loading reproduces, and loading re-checks both through `posting::prepare`, so a hand-edited file cannot reuse a key or forge a reversal. All four versions load; `v1`–`v3` files carrying metadata are rejected
+- Posting metadata is written at the end of an `ENTRY`/`CLOSING` line as `KEY <key>` then `REVERSES <posting id>` under a `v4` header; a posting id is the entry's position in the journal, which loading reproduces, and loading re-checks both through `posting::prepare`, so a hand-edited file cannot reuse a key or forge a reversal. A recorded time follows as `AT <nanoseconds>` under a `v5` header, and loading refuses one earlier than the posting before it. All five versions load; `v1`–`v3` files carrying metadata, and `v1`–`v4` files carrying a recorded time, are rejected. Data directories and the CLI record a time with every posting, so what they save is `v5`
 - All-or-nothing load: a malformed or invalid file throws and never yields a partial session
 - Atomic, durable save: write a temporary file, flush it to stable storage (`fsync`; `F_FULLFSYNC` on macOS; `FlushFileBuffers` on Windows), rename it over the target, then sync the directory so the rename survives power loss too
 - Supported journal-entry dates: `[1900-01-01T00:00:00Z, 2200-01-01T00:00:00Z)`; out-of-range dates are rejected on save, on load, and by the CLI, never clamped
@@ -381,24 +383,24 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**934 tests** with the server enabled, as CI builds it (909 without it), all passing: 932 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; eleven POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory, of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**943 tests** with the server enabled, as CI builds it (917 without it), all passing: 941 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; eleven POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory, of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
 | domain (Account, ChartOfAccounts, Money, JournalEntry, NormalBalance, Period, date formatting, checked arithmetic) | 138 |
 | ledger | 18 |
-| posting (including idempotency keys and reversals) | 95 |
+| posting (including idempotency keys, reversals, and recorded times) | 97 |
 | formula (Lexer, Rational, Parser, Evaluator) | 118 |
 | computed | 44 |
 | trialbalance | 54 |
 | reporting | 30 |
 | closing | 52 |
 | journalquery | 22 |
-| persistence (snapshots, exact timestamp reconstruction, non-ASCII paths, the write-ahead log, change records, data directories) | 176 |
+| persistence (snapshots, exact timestamp reconstruction, non-ASCII paths, the write-ahead log, change records, data directories, recorded times through the log and checkpoints under a stepped clock) | 182 |
 | exception safety (allocation-failure injection) | 7 |
 | service (every change, concurrent writers/readers/checkpoints, crash-only failure) | 6 |
 | cli (input parsing, command parsing, session, process-level end-to-end including `--version`, usage errors, paths with spaces, the demo script, data directories, and `SIGKILL` crash recovery) | 146 |
-| server (every endpoint and error code without sockets; text round-tripping through a restart; a log failure answered 503; over real HTTP: body limits, concurrent clients racing the same keys, a graceful stop under load, an exclusive port; the real executable: exit codes, SIGTERM, the directory lock, a log failure that stops it, and `SIGKILL` under concurrent load) | 25 |
+| server (every endpoint and error code without sockets; text round-tripping through a restart; a log failure answered 503; over real HTTP: body limits, concurrent clients racing the same keys, a graceful stop under load, an exclusive port; the real executable: exit codes, SIGTERM, the directory lock, a log failure that stops it, and `SIGKILL` under concurrent load) | 26 |
 | smoke | 1 |
 | package (an external `find_package` consumer: relocated install tree, and build tree) | 2 |
 
@@ -585,7 +587,8 @@ curl -s -X POST localhost:8080/v1/entries -H 'Content-Type: application/json' -H
      -d '{"date": "2026-03-02", "description": "Order 1001",
           "lines": [{"account": "1000", "debit": "12.50"}, {"account": "4000", "credit": "12.50"}]}'
 # {"date":"2026-03-02","description":"Order 1001","id":1,"idempotency_key":"order-1001","kind":"standard",
-#  "lines":[{"account":"1000","debit":"12.50"},{"account":"4000","credit":"12.50"}]}      -> 201 Created
+#  "lines":[{"account":"1000","debit":"12.50"},{"account":"4000","credit":"12.50"}],
+#  "recorded_at":"2026-12-17T09:41:07.123456Z"}                                            -> 201 Created
 # The same request again -> 200, the same body, and Idempotent-Replayed: true
 curl -s 'localhost:8080/v1/trial-balance?as_of=2026-12-31'
 ```
@@ -599,7 +602,7 @@ curl -s 'localhost:8080/v1/trial-balance?as_of=2026-12-31'
 | `GET /v1/accounts/{code}` | one account |
 | `POST /v1/entries` | `{"date", "description", "lines": [{"account", "debit" \| "credit"}]}` with an `Idempotency-Key` header → `201` with `Location`, or `200` + `Idempotent-Replayed: true` for a retry |
 | `GET /v1/entries?after=&limit=` | the journal in posting order, `limit` (1–1000, default 100) entries after entry `after`; `next_after` is the `after` for the next page, or `null` |
-| `GET /v1/entries/{id}` | one entry, with `reverses` / `reversed_by` when it has them |
+| `GET /v1/entries/{id}` | one entry, with `reverses` / `reversed_by` when it has them, and `recorded_at`: when the ledger recorded it, as fixed-width RFC 3339 UTC with microseconds (so values sort as strings), or `null` for an entry saved before times were recorded |
 | `POST /v1/entries/{id}/reversal` | `{"date", "description"?}` with an `Idempotency-Key` header: posts the exact mirror of entry `id` |
 | `GET /v1/trial-balance?as_of=` | the trial balance, cumulative or as of a date |
 
@@ -799,7 +802,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 ## 14. Known Limitations
 
 - **One currency per ledger.** Cross-currency arithmetic is rejected, and there is no currency conversion.
-- **Final-state persistence, not an audit log.** Snapshots record each accounting period's current state, not when it was locked; posting timestamps (`postedAt`) are not persisted.
+- **Final-state persistence, not a full audit log.** Snapshots record when each posting was recorded, but each accounting period only in its current state, not when it was locked.
 - **Accounting periods cannot be reopened** (`Open → Closed` is one-way).
 - **One process per data directory.** A data directory is locked while open; there is no concurrent access, replication, or log shipping. The log is compacted only by an explicit `checkpoint`.
 - **At most 1,000 closing entries per ledger.** Closing validation replays history, and the cap bounds that cost; it is a limit, not an incremental algorithm.
@@ -812,7 +815,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 Version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), and the `ledgercore` CLI.
 
-- 934 tests (with the server), all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 943 tests (with the server), all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 
@@ -827,7 +830,6 @@ Reasonable, currently-unimplemented future work:
 - Richer fiscal-period abstractions (e.g. named fiscal calendars) built on top of the existing `Period` primitive
 - Additional reporting capabilities (e.g. comparative periods, cash flow statement)
 - Performance work on full-history replay in `generateAsOf`/`generateForPeriod`, if a future use case demonstrates it's actually needed
-- Recording when each entry was posted in the snapshot and log. Today `PostedJournalEntry::postedAt()` is the time the entry was applied in the current process, so it changes across a restart; the server therefore does not expose it
 
 None of the above is implemented today.
 

@@ -98,4 +98,12 @@ public:
     explicit InvalidReversalException(const std::string& message) : LedgerException(message) {}
 };
 
+// A posting recorded at a time earlier than one already in the ledger:
+// recorded times never go backwards in posting order (see
+// ledger::Ledger::nextRecordedAt()).
+class InvalidRecordedTimeException : public ledgercore::LedgerException {
+public:
+    explicit InvalidRecordedTimeException(const std::string& message) : LedgerException(message) {}
+};
+
 } // namespace ledgercore::posting

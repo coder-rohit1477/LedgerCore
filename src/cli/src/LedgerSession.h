@@ -97,6 +97,9 @@ public:
     void replaceState(persistence::LoadedSession loaded);
 
 private:
+    // metadata, recorded at the next time from the system clock.
+    ledger::PostingMetadata recordedNow(ledger::PostingMetadata metadata) const;
+
     std::unique_ptr<domain::ChartOfAccounts> chart_;
     std::unique_ptr<ledger::Ledger> ledger_;
     std::unique_ptr<computed::ComputedAccountRegistry> computedAccounts_;
