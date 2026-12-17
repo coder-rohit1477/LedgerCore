@@ -56,7 +56,7 @@ jobs:
           g++ --version
 
       - name: Configure
-        run: cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON
+        run: cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON -DLEDGERCORE_BUILD_BENCHMARKS=ON
 
       - name: Build
         run: cmake --build build/release --parallel "$(nproc)" 2>&1 | tee build/release-build.log
@@ -291,7 +291,7 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON -DLEDGERCORE_BUILD_BENCHMARKS=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build (Release and Debug)

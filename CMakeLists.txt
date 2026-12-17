@@ -40,6 +40,10 @@ option(LEDGERCORE_INSTALL "Install the LedgerCore library as a CMake package" ${
 # dependency-free.
 option(LEDGERCORE_BUILD_SERVER "Build the HTTP/JSON server (fetches cpp-httplib and nlohmann/json)" OFF)
 
+# Benchmarks: the engine's in-memory costs (Google Benchmark) and a load
+# generator for durable throughput and latency. Off by default.
+option(LEDGERCORE_BUILD_BENCHMARKS "Build the benchmarks (fetches Google Benchmark)" OFF)
+
 add_subdirectory(src)
 
 if (LEDGERCORE_INSTALL AND NOT LEDGERCORE_BUILD_FUZZERS)
@@ -54,4 +58,7 @@ if (LEDGERCORE_BUILD_TESTS)
 endif()
 if (LEDGERCORE_BUILD_FUZZERS)
     add_subdirectory(fuzz)
+endif()
+if (LEDGERCORE_BUILD_BENCHMARKS)
+    add_subdirectory(bench)
 endif()

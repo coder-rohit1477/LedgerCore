@@ -32,7 +32,12 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
 - **Verification.** 943 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, and that every write-ahead log append is synced before the next; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
-Measured performance (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
+**Benchmarks** ([`bench/`](bench/), results and method in [`docs/benchmarks.md`](docs/benchmarks.md)) are reproducible: Google Benchmark for the engine's in-memory costs, and a closed-loop load generator for durable throughput and latency with 1–64 concurrent clients. The baseline, on an Apple M5 with `F_FULLFSYNC`:
+
+- The engine validates and applies a posting in 0.2–0.4 µs; making it durable takes 4 ms. Every durable path (a bare sync, the service, and HTTP) tops out at about **250 postings per second, whatever the number of clients**, because each posting holds the write lock through its own sync. Over HTTP, latency therefore grows as 4 ms × clients (257 ms median at 64), shared evenly between clients.
+- The measurements found a fairness bug: called directly from several threads, `LedgerService::submit` lets one thread keep the write lock while others complete **no** postings for over 6 seconds (`std::mutex` promises no fairness). Group commit, which shares one sync across a batch of waiting writers in FIFO order, is the next step and addresses both.
+
+Earlier measurements of larger workloads (one machine — Apple M5, 16 GB, AppleClang 21, `Release` — using an ad-hoc timing harness that is not part of this repository; indicative only, not a guarantee):
 
 | Workload | Time |
 |---|---|
@@ -383,7 +388,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**943 tests** with the server enabled, as CI builds it (917 without it), all passing: 941 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; eleven POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory, of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**943 tests** with the server enabled (917 without it), all passing, plus 4 benchmark smoke runs when the benchmarks are built (947 in CI's GCC `Release` job; 935 on Windows): 941 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; eleven POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory, of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
@@ -471,6 +476,7 @@ Build options:
 | `LEDGERCORE_SANITIZE_THREAD` | `OFF` | builds everything with ThreadSanitizer (not combinable with `LEDGERCORE_SANITIZE`) |
 | `LEDGERCORE_WARNINGS_AS_ERRORS` | `OFF` | makes any compiler warning in LedgerCore's own targets an error (`-Werror` / `/WX`); CI turns it on. Off by default so a newer compiler's new warnings never break a source build |
 | `LEDGERCORE_BUILD_SERVER` | `OFF` | builds `ledgercore-server` and its tests; fetches cpp-httplib and nlohmann/json (header-only, pinned by SHA-256). Off by default so the engine and CLI build with no third-party code; CI turns it on |
+| `LEDGERCORE_BUILD_BENCHMARKS` | `OFF` | builds `ledgercore-engine-benchmarks` (Google Benchmark, pinned by SHA-256) and `ledgercore-loadgen`, and registers a short smoke run of each with CTest; see [`docs/benchmarks.md`](docs/benchmarks.md). CI turns it on in the GCC `Release` and Windows jobs |
 | `LEDGERCORE_INSTALL` | `ON` when LedgerCore is the top-level project, `OFF` when included by another project | installs the engine library as the `LedgerCore` CMake package |
 
 ### Using LedgerCore as a Library
@@ -528,11 +534,11 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on 
 
 | Job | Toolchain / configuration | Checks |
 |---|---|---|
-| Build and test | GCC, `Release`, warnings as errors | configure, build, full CTest suite, `strace` checks that each save syncs the file, renames, then syncs the directory, and that each write-ahead log append is synced before the next, source tree left clean |
+| Build and test | GCC, `Release`, warnings as errors, benchmarks built and smoke-run | configure, build, full CTest suite, `strace` checks that each save syncs the file, renames, then syncs the directory, and that each write-ahead log append is synced before the next, source tree left clean |
 | ASan + UBSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE=ON`, warnings as errors | confirms both sanitizers are compiled in and linked, then the full CTest suite (with LeakSanitizer) |
 | TSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE_THREAD=ON`, warnings as errors | confirms ThreadSanitizer is compiled in and linked, then the full CTest suite; any data race fails the test that hits it |
 | Static analysis | clang-tidy 18 with [`.clang-tidy`](.clang-tidy) | every `src/**/*.cpp` file and project headers; any finding is an error |
-| Windows | MSVC (Visual Studio 2022, `windows-2022`), `Release` and `Debug`, warnings as errors | configure, build, full CTest suite in both configurations, both configurations installed into one prefix and consumed by an external `find_package` project, source tree left clean |
+| Windows | MSVC (Visual Studio 2022, `windows-2022`), `Release` and `Debug`, warnings as errors, benchmarks built and smoke-run | configure, build, full CTest suite in both configurations, both configurations installed into one prefix and consumed by an external `find_package` project, source tree left clean |
 | Fuzzing | Clang 18 + libFuzzer, ASan + UBSan, `-DLEDGERCORE_BUILD_FUZZERS=ON` | replays every seed corpus, then fuzzes each target for 60 s; any crash, sanitizer report, hang, or contract violation fails the job and uploads the failing input |
 
 To reproduce locally, use the build and sanitizer commands above (add `-DCMAKE_BUILD_TYPE=Release` or `Debug` to match CI), and for static analysis:
@@ -750,6 +756,9 @@ LedgerCore/
 │   └── Sanitizers.cmake
 ├── examples/
 │   └── demo.txt
+├── bench/                (opt-in benchmarks: Google Benchmark engine costs, ledgercore-loadgen)
+├── docs/
+│   └── benchmarks.md     (method, environment, baseline results)
 ├── fuzz/                 (opt-in libFuzzer targets, seed corpora, dictionaries)
 ├── src/
 │   ├── domain/
@@ -824,6 +833,8 @@ This is not a claim of production readiness — see [Overview](#1-overview).
 ## 16. Roadmap
 
 Reasonable, currently-unimplemented future work:
+
+- Group commit for the write-ahead log: share one sync across the postings waiting for it, with writers served in FIFO order. The [baseline](docs/benchmarks.md) shows durable throughput capped at one posting per sync (about 250 per second on the measured machine) and starvation under the current mutex
 
 - Reopening a closed accounting period (deliberately unsupported today: `Open → Closed` is one-way)
 - Incremental closing-entry validation, which would remove the need for the closing-entry cap
