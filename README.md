@@ -4,6 +4,34 @@
 
 A modular C++17 double-entry accounting engine built around exact monetary arithmetic, immutable domain objects, explicit accounting invariants, a strictly layered architecture, deterministic reporting, and a test suite mapped directly to accounting properties.
 
+## At a glance
+
+A double-entry accounting engine in C++17, with a crash-safe storage
+layer and a concurrent HTTP service on top. Four problems it solves, with
+the evidence for each:
+
+| Problem | How | Evidence |
+|---|---|---|
+| **The books are never wrong** | Exact integer money with overflow checks. One mutation path (`posting::prepare` checks everything, then `commit` applies). Balances are always re-derived from history, never stored. | Property tests of the accounting identities; an allocation-failure harness that fails every allocation of every operation and checks that nothing changed |
+| **An acknowledged change is never lost** | A write-ahead log with two CRC32C checksums per record (to tell a torn write from corruption). Changes are synced before they are acknowledged. Crash-only after any I/O failure, and a failed `fsync` is never retried. | Real processes `SIGKILL`ed under load; `strace` in CI checks the order of writes and syncs |
+| **Retries post exactly once** | Idempotency keys stored durably with each posting, and compared with the whole request. Corrections are reversals, never deletes. | The server killed four times while 16 clients retry: every key posted exactly once |
+| **Throughput without weaker guarantees** | Group commit: FIFO turns, a leader that writes and syncs each batch once, and readers that see only durable state | **8,035 durable postings/s at 64 clients, 32× the baseline**, with an 8 ms median ([benchmarks](docs/benchmarks.md)) |
+
+**Verified by:**
+
+- 958 tests, run with ASan, UBSan and TSan;
+- coverage of `src/` measured in CI, with a floor (95% of lines);
+- mutation checks of the concurrency code;
+- five libFuzzer targets;
+- GCC, Clang and MSVC builds, with warnings as errors.
+
+**Read next:**
+
+- [`docs/design.md`](docs/design.md): every major decision, the
+  alternatives rejected, and the failure model;
+- [`docs/benchmarks.md`](docs/benchmarks.md): how throughput was
+  measured, and what measuring changed.
+
 ## 1. Overview
 
 LedgerCore is a from-scratch double-entry bookkeeping engine: a Chart of Accounts, balanced Journal Entries, a Ledger, a Posting Engine, Trial Balance snapshots (cumulative, as-of, and period-scoped), a small formula language for computed accounts, and Balance Sheet / Income Statement reporting — plus a text snapshot format for saving and reloading a session, and two front ends that drive it: a command-line interface (`ledgercore`) and an optional HTTP/JSON server (`ledgercore-server`).
@@ -173,6 +201,8 @@ Earlier measurements of larger workloads (one machine — Apple M5, 16 GB, Apple
 - A whole `JournalEntry` is included or excluded as one unit; its lines are never split across a boundary
 
 ## 4. Architecture
+
+The reasons behind the persistence, concurrency, and API design — with the alternatives rejected and the failure model — are in [`docs/design.md`](docs/design.md).
 
 Modules form strict layers; each one depends only on modules in lower rows (arrows may skip rows), and every module also uses `domain` directly:
 
@@ -778,7 +808,8 @@ LedgerCore/
 │   └── demo.txt
 ├── bench/                (opt-in benchmarks: Google Benchmark engine costs, ledgercore-loadgen)
 ├── docs/
-│   └── benchmarks.md     (method, environment, baseline results)
+│   ├── benchmarks.md     (method, environment, baseline and group-commit results)
+│   └── design.md         (design decisions, alternatives rejected, failure model)
 ├── fuzz/                 (opt-in libFuzzer targets, seed corpora, dictionaries)
 ├── src/
 │   ├── domain/
