@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -65,13 +66,37 @@ class WriteAheadLog;
 // refuses every further change and checkpoint: reopening it recovers
 // whatever the log durably holds. Reading the ledger stays possible.
 //
-// Threads: changes (and checkpoint()) must come from one thread at a
-// time -- the caller serializes them. Any number of other threads may
-// read chart(), ledger() and computedAccounts() concurrently with a
-// change, provided they hold lockForReading() for as long as they use
-// them. A change holds the matching exclusive lock only while it is made
-// in memory -- after its record is durable -- so readers never wait for a
-// sync, and never see a change that a crash could take back.
+// Threads and group commit. Any number of threads may make changes at
+// once. They take turns in arrival order (first come, first served, so no
+// caller can be overtaken indefinitely). During its turn a change is
+// checked against every change before it -- durable or not yet -- made to
+// the working copy (below), and queued; a turn does no I/O. Its caller
+// then waits until the change is durable. Whichever waiting caller finds
+// no sync in progress leads the next one: it writes every change queued so
+// far to the log in one write, syncs once, and so makes them all durable
+// -- one sync serves as many changes as arrived while the previous one ran.
+//
+// To check a change against changes not yet durable without letting
+// anyone see those, the directory keeps two copies of the ledger: a
+// working copy, which changes are checked against and made to during their
+// turn, and the durable copy, which is what chart(), ledger()
+// and computedAccounts() return. After each sync, the leader brings the
+// durable copy up to date by replaying the newly durable records into it
+// with the same code that opening the directory uses to recover -- so the
+// ledger served is, by construction, the ledger a restart would recover.
+// The cost is memory: the ledger is held twice.
+//
+// A change returns once it is durable and in the durable copy. Any number
+// of threads may read chart(), ledger() and computedAccounts()
+// concurrently with changes, provided they hold lockForReading() for as
+// long as they use them. The durable copy is locked exclusively only
+// while newly durable records are replayed into it, so readers never wait
+// for a sync, and never see a change that a crash could take back. If a
+// write or sync fails, every change not yet durable fails with it (its
+// outcome is unknown) and the directory refuses further changes. A change
+// refused during its turn -- by its own checks, or because its record is
+// too large for the log -- changes nothing and does not stop the
+// directory.
 //
 // Changes the snapshot format cannot represent -- dates outside
 // [1900-01-01, 2200-01-01), account codes or computed-account names
@@ -104,9 +129,9 @@ public:
     DataDirectory(DataDirectory&&) = delete;
     DataDirectory& operator=(DataDirectory&&) = delete;
 
-    const domain::ChartOfAccounts& chart() const noexcept { return *state_.chart; }
-    const ledger::Ledger& ledger() const noexcept { return *state_.ledger; }
-    const computed::ComputedAccountRegistry& computedAccounts() const noexcept { return *state_.computedAccounts; }
+    const domain::ChartOfAccounts& chart() const noexcept { return *durable_.chart; }
+    const ledger::Ledger& ledger() const noexcept { return *durable_.ledger; }
+    const computed::ComputedAccountRegistry& computedAccounts() const noexcept { return *durable_.computedAccounts; }
 
     // Held while reading the ledger from a thread other than the one
     // making changes (see above). Shared: readers do not block each other.
@@ -120,6 +145,12 @@ public:
     // ComputedAccountRegistry::define().
     const domain::Account& addRootAccount(domain::AccountCode code, std::string name, domain::AccountType type);
     const domain::Account& addChildAccount(const domain::Account& parent, domain::AccountCode code, std::string name);
+    // The same, naming the parent by code: it is looked up when the change
+    // takes its turn, so it may be an account added by a change not yet
+    // durable. posting::AccountNotFoundException if no account has
+    // parentCode.
+    const domain::Account& addChildAccount(const domain::AccountCode& parentCode, domain::AccountCode code,
+                                           std::string name);
     ledger::PostingId post(const domain::JournalEntry& entry);
 
     // posting::submit(): a posting request that may be a retry. A replay
@@ -137,6 +168,20 @@ public:
     // recorded a change: metadata.recordedAt must be empty
     // (std::invalid_argument otherwise). A replay keeps the original time.
     posting::PostingOutcome submit(const domain::JournalEntry& entry, const ledger::PostingMetadata& metadata);
+
+    // A posting request built from the ledger it will be posted to.
+    struct PostingRequest {
+        domain::JournalEntry entry;
+        ledger::PostingMetadata metadata;
+    };
+    using BuildPosting = std::function<PostingRequest(const domain::ChartOfAccounts&, const ledger::Ledger&)>;
+    // submit(build(chart, ledger)), where build runs when the change takes
+    // its turn, against the working copy -- every change before it,
+    // durable or not -- so nothing can change between building a request
+    // and submitting it (e.g. a reversal built from its original, or a
+    // closing entry from the balances it closes). build must not call this
+    // directory, and must not keep references into what it is given.
+    posting::PostingOutcome submit(const BuildPosting& build);
     void defineAccountingPeriod(const domain::Period& period);
     void closeAccountingPeriod(const domain::Period& period);
     void defineComputedAccount(formula::ComputedAccountName name, std::string formulaSource);
@@ -149,41 +194,65 @@ public:
     bool checkpoint();
 
     // True once the directory refuses further changes (see above).
-    bool isBroken() const noexcept { return broken_; }
+    bool isBroken() const noexcept { return broken_.load(std::memory_order_acquire); }
 
     const std::filesystem::path& path() const noexcept { return directory_; }
 
-    // The sequence number of the last change made (0 if none ever was),
+    // The sequence number of the last durable change (0 if none ever was),
     // and of the change the newest snapshot was taken after.
-    std::uint64_t lastChange() const noexcept;
-    std::uint64_t lastCheckpoint() const noexcept { return snapshotSequence_; }
+    std::uint64_t lastChange() const noexcept { return durableSequence_.load(std::memory_order_acquire); }
+    std::uint64_t lastCheckpoint() const noexcept { return snapshotSequence_.load(std::memory_order_acquire); }
 
     // What opening the directory recovered: the number of changes replayed
     // from the log on top of the snapshot, and the size of a torn final
     // record removed from it.
     std::uint64_t replayedChanges() const noexcept { return replayedChanges_; }
+
+    // How many times the log has been synced since the directory was
+    // opened, each sync making one or more changes durable: with
+    // lastChange(), how well concurrent changes are sharing syncs.
+    std::uint64_t syncCount() const noexcept { return syncCount_.load(std::memory_order_acquire); }
     std::size_t discardedTailBytes() const noexcept { return discardedTailBytes_; }
 
 private:
     DataDirectory(std::filesystem::path directory, std::unique_ptr<detail::LockedFile> lock);
 
-    // Appends record to the log, then calls apply and returns what it
-    // returns. Refuses if broken; becomes broken if the log fails, or if
-    // apply throws after the record was logged.
+    struct Pipeline;  // the turn order, the records awaiting a write and sync, and who is leading
+    class Turn;       // holds the turn: the only change being checked, written and made
+
+    // During a turn: calls apply to make the change to the working copy,
+    // then queues record for the next leader to write and sync, and
+    // returns its sequence number. Throws, changing nothing, if record is
+    // too large for the log or apply throws.
     template <typename Apply>
-    decltype(auto) logThenApply(const std::string& record, Apply&& apply);
+    std::uint64_t applyThenQueue(std::string record, Apply&& apply);
+    // Returns once change sequence is durable and in the durable copy,
+    // leading the next write and sync if none is in progress. Throws if
+    // the directory failed before it was.
+    void waitUntilDurable(std::uint64_t sequence);
+    // During a turn: the sequence number of the last change queued.
+    std::uint64_t lastQueued() const;
+    // Stops all changes: everyone waiting for a sync gets an exception.
+    void fail() noexcept;
     void ensureUsable() const;
+    // The durable copy's account with code, which must exist.
+    const domain::Account& durableAccount(const domain::AccountCode& code) const;
 
     std::filesystem::path directory_;
     std::unique_ptr<detail::LockedFile> lock_;
     Clock clock_;
-    LoadedSession state_;
+    LoadedSession durable_;  // what readers see: every durable change
+    LoadedSession working_;  // every change written: checked against and made during turns
     std::unique_ptr<detail::WriteAheadLog> log_;
-    std::uint64_t snapshotSequence_ = 0;
+    std::unique_ptr<Pipeline> pipeline_;
+    std::atomic<std::uint64_t> durableSequence_{0};
+    std::atomic<std::uint64_t> snapshotSequence_{0};
+    std::atomic<std::uint64_t> syncCount_{0};
     std::uint64_t replayedChanges_ = 0;
     std::size_t discardedTailBytes_ = 0;
-    bool broken_ = false;
-    // Exclusive while a change is made in memory; shared by readers.
+    std::atomic<bool> broken_{false};
+    // Exclusive while durable records are replayed into the durable copy;
+    // shared by readers.
     mutable std::shared_mutex stateMutex_;
 };
 

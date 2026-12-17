@@ -340,8 +340,8 @@ TEST_F(ServerProcessTest, ALogFailureStopsItAndARestartRecoversTheAcknowledgedPo
 // Afterwards every key is in the ledger exactly once, as the entry its
 // client was told about, and the books balance.
 TEST_F(ServerProcessTest, KilledUnderLoadEveryKeyIsPostedExactlyOnce) {
-    constexpr int kClients = 4;
-    constexpr int kKeysPerClient = 30;
+    constexpr int kClients = 16;  // enough that kills land in the middle of large batches (group commit)
+    constexpr int kKeysPerClient = 15;
     constexpr int kKills = 4;
     constexpr int kKeys = kClients * kKeysPerClient;
 

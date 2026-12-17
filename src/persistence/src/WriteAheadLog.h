@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +18,11 @@ RecoveredWal openWal(const std::filesystem::path& path);
 
 // A write-ahead log file: records (see WalFormat.h) appended durably, one
 // at a time, by a single writer.
+//
+// Group commit: write() and writeAll() append records without syncing
+// them, and sync() makes every record written so far durable at once, so
+// one sync can cover many records. writeAll() writes a whole batch with a
+// single write. Writes must not overlap each other, nor syncs each other.
 //
 // Guarantees:
 //   - append() returns only once its record is on stable storage, so an
@@ -50,11 +56,27 @@ public:
     // or may not have reached the disk, so its outcome is unknown.
     std::uint64_t append(std::string_view payload);
 
+    // append() without the sync: the record is written, but durable only
+    // once a later sync() returns. Same failures as append(); a failed
+    // write leaves the log unusable.
+    std::uint64_t write(std::string_view payload);
+
+    // write() for every payload in order, as one write to the file; returns
+    // the first record's sequence number. Nothing is written if any payload
+    // is too large or too many sequence numbers would be needed.
+    std::uint64_t writeAll(const std::vector<std::string_view>& payloads);
+
+    // Makes every record written so far durable. Throws
+    // PersistenceException if the log is unusable or the sync fails --
+    // after which it is unusable: a failed sync is never retried.
+    void sync();
+
     // The sequence number the next append() will return.
     std::uint64_t nextSequence() const noexcept { return nextSequence_; }
 
-    // Whether an earlier write or sync failed; append() then always throws.
-    bool isBroken() const noexcept { return broken_; }
+    // Whether an earlier write or sync failed; append(), write() and
+    // sync() then always throw.
+    bool isBroken() const noexcept { return broken_.load(std::memory_order_acquire); }
 
 private:
     friend RecoveredWal openWal(const std::filesystem::path& path);
@@ -66,7 +88,7 @@ private:
     std::uint64_t endOffset_;
     std::uint64_t nextSequence_;
     bool sequenceExhausted_;
-    bool broken_ = false;
+    std::atomic<bool> broken_{false};  // read by sync() while write() may set it
 };
 
 struct RecoveredWal {
