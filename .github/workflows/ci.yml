@@ -13,6 +13,10 @@
 #   tsan         GCC, Debug, LEDGERCORE_SANITIZE_THREAD=ON (ThreadSanitizer):
 #                configure, build, full CTest suite -- any data race in the
 #                code shared between threads fails the test that hits it.
+#   coverage     GCC, Debug, LEDGERCORE_COVERAGE=ON (gcov, via
+#                cmake/Coverage.cmake): full CTest suite, run serially, then a
+#                gcovr report of src/ -- a summary on the run page, the HTML
+#                report as an artifact, and a floor below which the job fails.
 #   clang-tidy   Static analysis of src/ with the repository's .clang-tidy.
 #   fuzz         Clang 18 + libFuzzer (ASan + UBSan): replays the seed
 #                corpora, then fuzzes each target for a bounded time.
@@ -229,6 +233,67 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build/tsan --output-on-failure --parallel "$(nproc)"
+
+  coverage:
+    name: Coverage (GCC, gcov)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcovr
+          cmake --version
+          g++ --version
+          gcovr --version
+
+      - name: Configure
+        run: cmake -S . -B build/coverage -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++ -DLEDGERCORE_COVERAGE=ON -DLEDGERCORE_WARNINGS_AS_ERRORS=ON -DLEDGERCORE_BUILD_SERVER=ON
+
+      - name: Build
+        run: cmake --build build/coverage --parallel "$(nproc)"
+
+      # Serially: test processes run in parallel (the CLI and server tests
+      # start many processes) write the same .gcda files at once, and
+      # libgcov was seen to corrupt them ("Merge mismatch").
+      - name: Test
+        run: ctest --test-dir build/coverage --output-on-failure
+
+      # The floor sits just below the measured coverage, so a change that
+      # adds untested code fails here. Branches thrown only by exceptions
+      # (every call that can throw) are left out: they are noise.
+      - name: Report coverage of src/
+        run: |
+          mkdir -p build/coverage-report
+          gcovr --root . --filter 'src/' --exclude-unreachable-branches --exclude-throw-branches \
+            --txt build/coverage-report/coverage.txt \
+            --html-details build/coverage-report/index.html \
+            --print-summary \
+            --fail-under-line 94 --fail-under-function 99 --fail-under-branch 85 \
+            build/coverage | tee build/coverage-report/summary.txt
+          {
+            echo '### Coverage of src/'
+            echo '```'
+            tail -n 3 build/coverage-report/summary.txt
+            echo '```'
+            echo '<details><summary>Per file</summary>'
+            echo
+            echo '```'
+            cat build/coverage-report/coverage.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-report
+          path: build/coverage-report/
+          if-no-files-found: ignore
 
   clang-tidy:
     name: Static analysis (clang-tidy)

@@ -31,7 +31,7 @@ Each item below is backed by the test suite or CI in this repository unless mark
 - **Group commit.** Concurrent changes take turns in arrival order (a ledger needs one order of postings) and share syncs: while one sync runs, the changes that arrive queue up, and the next sync makes them all durable at once — 8,035 durable postings per second at 64 clients against 250 before, with a flat 8 ms median, on the [measured machine](docs/benchmarks.md). Each change is checked against every change before it, durable or not, using a private working copy of the ledger; readers see a second copy that the leader of each sync brings up to date by replaying the newly durable records with the same code a restart uses to recover, so what is served is what a crash would recover. Measuring the first version found that on APFS a write to a file waits for an `F_FULLFSYNC` of it in progress, which is why only the leader writes to the log (one write per batch).
 - **A concurrent HTTP/JSON service.** `ledgercore-server` serves the ledger to many clients at once, sharing syncs between them (above); reads run in parallel and never wait for a sync, because the exclusive lock covers only the in-memory step after changes are durable. Postings require an `Idempotency-Key`, so every client retry is safe; amounts are exact decimal strings, and unknown fields, unknown query parameters, and JSON numbers for money are rejected rather than ignored. Everything is bounded (worker threads, queued connections, body size, timeouts), it binds to loopback by default, and a failed log write takes it out of service (503) until a restart recovers. ThreadSanitizer runs the whole suite in CI, including clients racing to post the same keys over real sockets; removing any one lock makes it fail. An end-to-end test `SIGKILL`s the real server four times while clients post and retry, restarting it on the same port: every key ends up posted exactly once, as the entry its client was told about — including the requests whose entry was durable but whose reply the kill cut off, which the retry gets back as a replay (and which, without keys, become duplicates: that mutation fails the test).
 - **Bounded adversarial input.** Explicit limits on chart depth, formula depth, computed-evaluation depth, and closing-entry count (see [Resource Limits](#resource-limits-and-complexity)) turn hostile snapshots and formulas into ordinary errors instead of unbounded recursion or quadratic hangs.
-- **Verification.** 953 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, that every write-ahead log append is synced before the next, and that each data directory change made by one caller at a time is written and synced before it returns; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
+- **Verification.** 958 tests, including two that build and run an external project against the installed (and relocated) CMake package. CI on every push: GCC 13 `Release`, plus `strace` checks that every save syncs the file, renames it, then syncs the directory, that every write-ahead log append is synced before the next, and that each data directory change made by one caller at a time is written and synced before it returns; GCC `Debug` with AddressSanitizer + UndefinedBehaviorSanitizer + LeakSanitizer; GCC `Debug` with ThreadSanitizer; line and branch coverage of `src/` with gcov (95% of lines, 99% of functions, 87% of branches, with a floor that fails CI); clang-tidy 18 with any finding fatal; MSVC (Visual Studio 2022) on Windows, `Release` and `Debug`. The same suite is also run locally on macOS with AppleClang, in `Release` and under ASan/UBSan. Project targets build with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion`.
 
 **Benchmarks** ([`bench/`](bench/), results and method in [`docs/benchmarks.md`](docs/benchmarks.md)) are reproducible: Google Benchmark for the engine's in-memory costs, and a closed-loop load generator for durable throughput and latency with 1–64 concurrent clients. The baseline, on an Apple M5 with `F_FULLFSYNC`:
 
@@ -397,7 +397,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 
 ## 9. Testing
 
-**949 tests** with the server enabled (923 without it), all passing, plus 4 benchmark smoke runs when the benchmarks are built (953 in CI's GCC `Release` job; 940 on Windows): 947 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; twelve POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory (alone and in the middle of concurrent writes), of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**954 tests** with the server enabled (928 without it), all passing, plus 4 benchmark smoke runs when the benchmarks are built (958 in CI's GCC `Release` job; 944 on Windows): 952 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; thirteen POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory (alone, in the middle of concurrent writes, and while writing a checkpoint's snapshot), of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
@@ -410,7 +410,7 @@ These limits bound recursion depth and time, **not total memory**: input size it
 | reporting | 30 |
 | closing | 52 |
 | journalquery | 22 |
-| persistence (snapshots, exact timestamp reconstruction, non-ASCII paths, the write-ahead log, change records, data directories, recorded times through the log and checkpoints under a stepped clock, group commit: concurrent writers, retries, fairness, requests built against changes not yet durable, a log failure mid-batch) | 188 |
+| persistence (snapshots, exact timestamp reconstruction, non-ASCII paths, the write-ahead log, change records, data directories, recorded times through the log and checkpoints under a stepped clock, group commit: concurrent writers, retries, fairness, requests built against changes not yet durable, a log failure mid-batch; checkpoints that fail before and after their snapshot exists) | 193 |
 | exception safety (allocation-failure injection) | 7 |
 | service (every change, concurrent writers/readers/checkpoints, crash-only failure) | 6 |
 | cli (input parsing, command parsing, session, process-level end-to-end including `--version`, usage errors, paths with spaces, the demo script, data directories, and `SIGKILL` crash recovery) | 146 |
@@ -436,7 +436,7 @@ The suite mixes unit, integration, and property-style tests, targeted at the inv
 - CLI behavior through the real executable (exit codes, REPL vs. script error handling, save/load)
 - compile-time API guarantees (e.g. `Account` is neither copyable nor movable; the raw child-attach operation is not publicly callable)
 
-Code coverage is not currently measured by this repository, so no coverage percentage is claimed.
+Coverage of `src/`, measured by gcov in CI on Linux with the server built: **95.1% of lines, 99.5% of functions, 86.7% of branches** (branches taken only when an exception is thrown are left out). Most of what is not covered is the handling of system calls failing — `fstat`, `pread`, `ftruncate`, or a sync returning an error, or being interrupted — which no test can cause without a fault-injection layer. That includes the path that refuses to retry a failed sync, whose behaviour above the file layer is tested with real write failures instead. Code that only runs on macOS (`F_FULLFSYNC`) or Windows counts as not built, and code that runs only in a process a test kills is not counted.
 
 ## 10. Build & Test
 
@@ -466,6 +466,15 @@ cmake --build build-tsan
 TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build-tsan --output-on-failure
 ```
 
+Coverage (GCC or Clang, gcov format; [gcovr](https://gcovr.com) for the report). Run the tests serially: test processes that run at once write the same `.gcda` files, and libgcov can corrupt them.
+
+```sh
+cmake -S . -B build-coverage -DCMAKE_BUILD_TYPE=Debug -DLEDGERCORE_COVERAGE=ON -DLEDGERCORE_BUILD_SERVER=ON
+cmake --build build-coverage
+ctest --test-dir build-coverage
+gcovr --root . --filter 'src/' --exclude-unreachable-branches --exclude-throw-branches build-coverage
+```
+
 On Windows, Visual Studio generators build several configurations in one build directory, so the configuration is chosen when building and testing (PowerShell or `cmd`):
 
 ```sh
@@ -474,7 +483,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-`LEDGERCORE_SANITIZE` and `LEDGERCORE_SANITIZE_THREAD` are GCC/Clang-only; sanitizer and clang-tidy runs are part of the Linux CI.
+`LEDGERCORE_SANITIZE`, `LEDGERCORE_SANITIZE_THREAD`, and `LEDGERCORE_COVERAGE` are GCC/Clang-only; sanitizer, coverage, and clang-tidy runs are part of the Linux CI.
 
 Build options:
 
@@ -483,6 +492,7 @@ Build options:
 | `LEDGERCORE_BUILD_TESTS` | `ON` when LedgerCore is the top-level project, `OFF` when included by another project | builds the test suite (and fetches GoogleTest) |
 | `LEDGERCORE_SANITIZE` | `OFF` | builds everything with ASan + UBSan |
 | `LEDGERCORE_SANITIZE_THREAD` | `OFF` | builds everything with ThreadSanitizer (not combinable with `LEDGERCORE_SANITIZE`) |
+| `LEDGERCORE_COVERAGE` | `OFF` | builds everything with gcov instrumentation, at `-O0` (not combinable with a sanitizer) |
 | `LEDGERCORE_WARNINGS_AS_ERRORS` | `OFF` | makes any compiler warning in LedgerCore's own targets an error (`-Werror` / `/WX`); CI turns it on. Off by default so a newer compiler's new warnings never break a source build |
 | `LEDGERCORE_BUILD_SERVER` | `OFF` | builds `ledgercore-server` and its tests; fetches cpp-httplib and nlohmann/json (header-only, pinned by SHA-256). Off by default so the engine and CLI build with no third-party code; CI turns it on |
 | `LEDGERCORE_BUILD_BENCHMARKS` | `OFF` | builds `ledgercore-engine-benchmarks` (Google Benchmark, pinned by SHA-256) and `ledgercore-loadgen`, and registers a short smoke run of each with CTest; see [`docs/benchmarks.md`](docs/benchmarks.md). CI turns it on in the GCC `Release` and Windows jobs |
@@ -546,6 +556,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on 
 | Build and test | GCC, `Release`, warnings as errors, benchmarks built and smoke-run | configure, build, full CTest suite, `strace` checks that each save syncs the file, renames, then syncs the directory, that each write-ahead log append is synced before the next, and that each data directory change is synced before it returns, source tree left clean |
 | ASan + UBSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE=ON`, warnings as errors | confirms both sanitizers are compiled in and linked, then the full CTest suite (with LeakSanitizer) |
 | TSan | GCC, `Debug`, `-DLEDGERCORE_SANITIZE_THREAD=ON`, warnings as errors | confirms ThreadSanitizer is compiled in and linked, then the full CTest suite; any data race fails the test that hits it |
+| Coverage | GCC, `Debug`, `-DLEDGERCORE_COVERAGE=ON`, warnings as errors | the full CTest suite (serially), then a gcovr report of `src/`: the summary and per-file table on the run page, the HTML report as an artifact; fails below 94% of lines, 99% of functions, or 85% of branches (exception-only branches excluded) |
 | Static analysis | clang-tidy 18 with [`.clang-tidy`](.clang-tidy) | every `src/**/*.cpp` file and project headers; any finding is an error |
 | Windows | MSVC (Visual Studio 2022, `windows-2022`), `Release` and `Debug`, warnings as errors, benchmarks built and smoke-run | configure, build, full CTest suite in both configurations, both configurations installed into one prefix and consumed by an external `find_package` project, source tree left clean |
 | Fuzzing | Clang 18 + libFuzzer, ASan + UBSan, `-DLEDGERCORE_BUILD_FUZZERS=ON` | replays every seed corpus, then fuzzes each target for 60 s; any crash, sanitizer report, hang, or contract violation fails the job and uploads the failing input |
@@ -833,13 +844,13 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 - **Memory is not bounded.** The resource limits bound recursion and time, not input size (see [Resource Limits](#resource-limits-and-complexity)).
 - **Static libraries only, no prebuilt binaries.** LedgerCore is built from source with CMake; there is no shared-library build option and no package-manager (vcpkg/Conan) recipe.
 - **Platforms.** Linux (GCC), macOS (AppleClang), and Windows x64 (MSVC) are tested; sanitizer and clang-tidy runs are Linux-only. MinGW-w64 is not part of CI. The CLI takes file paths as narrow command-line arguments, so on Windows a path the process's narrow encoding cannot represent cannot be passed to it (the library API takes `std::filesystem::path` and has no such limit).
-- **No coverage measurement**, so no coverage percentage is claimed.
+- **System-call failures are tested only where a test can cause them** (a full disk or a file-size limit); other failures of `fsync`, `pread`, and the like are not injected, so their handling is reviewed rather than tested (see [Testing](#9-testing)).
 
 ## 15. Current Status
 
 Latest release: version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). `main` has unreleased changes since that tag: the HTTP/JSON server (`ledgercore-server`), snapshot formats `v4` and `v5` (not yet declared stable), and the deprecation of `PostedJournalEntry::postedAt()`. Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), the `ledgercore` CLI, and the `ledgercore-server` HTTP/JSON service.
 
-- 949 tests (with the server), all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
+- 954 tests (with the server), all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
 - Production dependency graph verified directly against CMake target links and `#include` usage — no undocumented dependency exists
 

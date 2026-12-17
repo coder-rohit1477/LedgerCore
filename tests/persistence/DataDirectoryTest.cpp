@@ -9,7 +9,11 @@
 //   - a retried posting request is answered, not logged, before and
 //     after reopening, and reversals are kept;
 //   - inconsistent directories (a missing range of changes, a log without
-//     a snapshot, a logged change that cannot be replayed) are refused;
+//     a snapshot, a snapshot after the last possible change, a logged
+//     change that cannot be replayed) are refused, as are file names that
+//     are almost its own;
+//   - a checkpoint that fails before its snapshot exists leaves the
+//     directory usable; one that fails after it stops the directory;
 //   - a torn final record is removed, and after a real write failure the
 //     directory refuses changes until reopened.
 // Killing a process that is making changes is tested end to end, on the
@@ -183,6 +187,24 @@ TEST_F(DataDirectoryTest, ADirectoryIsHeldExclusivelyWhileOpen) {
     EXPECT_NO_THROW(open());
 }
 
+// Only exactly prefix + 20 digits, within 64 bits, names one of its files.
+TEST_F(DataDirectoryTest, NamesThatAreAlmostItsOwnAreRefused) {
+    for (const std::string name : {"snapshot-0000000000000000000a", "wal-99999999999999999999",
+                                   "snapshot-1", "wal-000000000000000000001"}) {
+        SCOPED_TRACE(name);
+        fs::remove_all(path_);
+        fs::create_directory(path_);
+        writeRawFile(path_ / name, "x");
+        EXPECT_THROW(open(), PersistenceException);
+        EXPECT_EQ(filesIn(path_), (std::set<std::string>{name}));
+    }
+}
+
+TEST_F(DataDirectoryTest, ADirectoryThatCannotBeCreatedIsReported) {
+    writeRawFile(root_ / "a-file", "x");
+    EXPECT_THROW(DataDirectory::open(root_ / "a-file" / "ledger", Currency("USD")), PersistenceException);
+}
+
 // ---------------------------------------------------------------------
 // Changes
 // ---------------------------------------------------------------------
@@ -342,6 +364,30 @@ TEST_F(DataDirectoryTest, ACheckpointInterruptedBeforeRemovingOldFilesIsComplete
     EXPECT_EQ(filesIn(path_), (std::set<std::string>{"LOCK", snapshotFile(1), logFile(2)}));
 }
 
+// Once snapshot-N exists, the log it supersedes must take no more changes:
+// if the next log cannot be created, the directory stops, and reopening
+// recovers from the snapshot.
+TEST_F(DataDirectoryTest, ACheckpointThatFailsAfterItsSnapshotStopsTheDirectory) {
+    std::string state;
+    {
+        const auto data = open();
+        data->addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+        data->addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue);
+        state = snapshotOf(*data);
+        fs::create_directory(path_ / (logFile(3) + ".tmp"));  // where the next log is created
+        EXPECT_THROW(data->checkpoint(), PersistenceException);
+        EXPECT_TRUE(fs::exists(path_ / snapshotFile(2)));
+        EXPECT_TRUE(data->isBroken());
+        EXPECT_THROW(data->addRootAccount(AccountCode("1100"), "Bank", AccountType::Asset), PersistenceException);
+        EXPECT_EQ(snapshotOf(*data), state);
+    }
+    fs::remove(path_ / (logFile(3) + ".tmp"));
+    const auto reopened = open();
+    EXPECT_EQ(snapshotOf(*reopened), state);
+    EXPECT_EQ(reopened->lastCheckpoint(), 2u);
+    EXPECT_NO_THROW(reopened->addRootAccount(AccountCode("1100"), "Bank", AccountType::Asset));
+}
+
 // ---------------------------------------------------------------------
 // Inconsistent directories
 // ---------------------------------------------------------------------
@@ -357,6 +403,12 @@ TEST_F(DataDirectoryTest, ALogWithoutASnapshotIsReportedAsCorruption) {
     fs::remove(path_ / snapshotFile(0));
     EXPECT_THROW(open(), WalCorruptionException);
     EXPECT_TRUE(fs::exists(path_ / logFile(1)));  // not removed, not replaced
+}
+
+TEST_F(DataDirectoryTest, ASnapshotAfterTheLastPossibleChangeIsReportedAsCorruption) {
+    fs::create_directory(path_);
+    writeRawFile(path_ / snapshotFile(UINT64_MAX), "x");
+    EXPECT_THROW(open(), WalCorruptionException);
 }
 
 TEST_F(DataDirectoryTest, ALogWhoseNameAndHeaderDisagreeIsReportedAsCorruption) {
@@ -454,6 +506,26 @@ TEST_F(DataDirectoryTest, AFailedLogWriteRefusesChangesUntilReopened) {
     EXPECT_EQ(snapshotOf(*reopened), state);
     EXPECT_FALSE(reopened->isBroken());
     EXPECT_NO_THROW(reopened->addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue));
+}
+
+// A checkpoint whose snapshot cannot be written leaves no snapshot behind,
+// so the log stays current and the directory carries on.
+TEST_F(DataDirectoryTest, ACheckpointWhoseSnapshotCannotBeWrittenLeavesTheDirectoryUsable) {
+    std::string state;
+    {
+        const auto data = open();
+        data->addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+        {
+            const ScopedFileSizeLimit limit(10);  // the snapshot fails within its header
+            EXPECT_THROW(data->checkpoint(), PersistenceException);
+        }
+        EXPECT_FALSE(data->isBroken());
+        EXPECT_EQ(filesIn(path_), (std::set<std::string>{"LOCK", snapshotFile(0), logFile(1)}));
+        data->addRootAccount(AccountCode("4000"), "Sales", AccountType::Revenue);
+        EXPECT_TRUE(data->checkpoint());
+        state = snapshotOf(*data);
+    }
+    EXPECT_EQ(snapshotOf(*open()), state);
 }
 #endif
 
