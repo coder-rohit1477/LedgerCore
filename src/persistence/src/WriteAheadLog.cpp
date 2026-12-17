@@ -20,41 +20,76 @@ WriteAheadLog::WriteAheadLog(std::unique_ptr<LockedFile> file, std::uint64_t end
       sequenceExhausted_(sequenceExhausted) {}
 
 std::uint64_t WriteAheadLog::append(std::string_view payload) {
-    if (broken_) {
+    const std::uint64_t sequence = write(payload);
+    sync();
+    return sequence;
+}
+
+std::uint64_t WriteAheadLog::write(std::string_view payload) {
+    return writeAll({payload});
+}
+
+std::uint64_t WriteAheadLog::writeAll(const std::vector<std::string_view>& payloads) {
+    if (isBroken()) {
         throw PersistenceException("write-ahead log " + file_->path().u8string()
                                    + " is unusable after an earlier write failure; reopen it to recover");
     }
-    if (payload.size() > kMaxWalPayloadSize) {
-        throw PersistenceException("write-ahead log record of " + std::to_string(payload.size())
-                                   + " bytes exceeds the maximum of " + std::to_string(kMaxWalPayloadSize));
+    for (const std::string_view payload : payloads) {
+        if (payload.size() > kMaxWalPayloadSize) {
+            throw PersistenceException("write-ahead log record of " + std::to_string(payload.size())
+                                       + " bytes exceeds the maximum of " + std::to_string(kMaxWalPayloadSize));
+        }
     }
-    if (sequenceExhausted_) {
+    // Sequence numbers nextSequence_ .. nextSequence_ + n - 1 must exist.
+    const std::uint64_t count = payloads.size();
+    if (count == 0) {
+        return nextSequence_;
+    }
+    if (sequenceExhausted_ || count - 1 > std::numeric_limits<std::uint64_t>::max() - nextSequence_) {
         throw PersistenceException("write-ahead log " + file_->path().u8string()
                                    + " has used every sequence number");
     }
 
     // Encoding can only fail by allocation, before anything is written,
     // so the log stays usable in that case.
-    const std::string record = encodeWalRecord(nextSequence_, payload);
+    std::string records;
+    for (std::uint64_t i = 0; i < count; ++i) {
+        records += encodeWalRecord(nextSequence_ + i, payloads[static_cast<std::size_t>(i)]);
+    }
 
     try {
-        file_->writeAt(endOffset_, record);
-        file_->sync();
+        file_->writeAt(endOffset_, records);
     } catch (...) {
-        // Some, all, or none of the record may be on disk; never retry the
-        // sync (see the class comment). Reopening recovers the truth.
-        broken_ = true;
+        // Some, all, or none of the records may be on disk. Reopening
+        // recovers the truth.
+        broken_.store(true, std::memory_order_release);
         throw;
     }
 
-    endOffset_ += record.size();
-    const std::uint64_t sequence = nextSequence_;
-    if (nextSequence_ == std::numeric_limits<std::uint64_t>::max()) {
+    endOffset_ += records.size();
+    const std::uint64_t first = nextSequence_;
+    const std::uint64_t last = first + (count - 1);
+    if (last == std::numeric_limits<std::uint64_t>::max()) {
         sequenceExhausted_ = true;
     } else {
-        ++nextSequence_;
+        nextSequence_ = last + 1;
     }
-    return sequence;
+    return first;
+}
+
+void WriteAheadLog::sync() {
+    if (isBroken()) {
+        throw PersistenceException("write-ahead log " + file_->path().u8string()
+                                   + " is unusable after an earlier write failure; reopen it to recover");
+    }
+    try {
+        file_->sync();
+    } catch (...) {
+        // Never retry the sync (see the class comment): the kernel may
+        // already have dropped what it failed to write.
+        broken_.store(true, std::memory_order_release);
+        throw;
+    }
 }
 
 void createWal(const std::filesystem::path& path, std::uint64_t firstSequence) {

@@ -39,12 +39,14 @@ public:
 // once: the layer a network server is built on, independent of its
 // protocol.
 //
-// Concurrency. Changes are serialized: a ledger needs one total order of
-// postings, and its write-ahead log is sequential -- each change is bound
-// by its sync, not by the CPU. Reads run in parallel with each other and
-// with changes: a reader waits only while a change already durable is
-// made in memory (microseconds), never for a sync, and never sees a
-// change a crash could take back (see persistence::DataDirectory).
+// Concurrency. Changes take turns in arrival order -- a ledger needs one
+// total order of postings -- and share syncs: every change written while a
+// sync runs is made durable by the next one (group commit; see
+// persistence::DataDirectory), so throughput grows with the number of
+// concurrent callers instead of being one change per sync. Reads run in
+// parallel with each other and with changes: a reader waits only while
+// changes already durable are made in memory (microseconds), never for a
+// sync, and never sees a change a crash could take back.
 //
 // Failure. If a change leaves the data directory unable to continue -- a
 // failed write or sync of its log, whose outcome is then unknown -- the
@@ -111,8 +113,8 @@ public:
     void closeAccountingPeriod(const domain::Period& period);
     void defineComputedAccount(formula::ComputedAccountName name, std::string formulaSource);
 
-    // persistence::DataDirectory::checkpoint(). Changes wait for it;
-    // reads do not.
+    // persistence::DataDirectory::checkpoint(). Changes wait for it (it
+    // takes its turn like a change); reads do not.
     bool checkpoint();
 
     struct Status {
@@ -128,13 +130,12 @@ public:
 private:
     void ensureServing() const;
 
-    // Runs change(directory) as the only change in progress; stops serving
-    // if it leaves the directory unable to continue.
+    // Runs change(directory); stops serving if it leaves the directory
+    // unable to continue.
     template <typename Change>
     auto change(Change&& change);
 
     std::unique_ptr<persistence::DataDirectory> directory_;
-    mutable std::mutex changeMutex_;  // serializes changes and checkpoints
     std::atomic<bool> serving_{true};
 };
 

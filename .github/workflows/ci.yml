@@ -119,6 +119,30 @@ jobs:
             exit 1
           fi
 
+      # The same for a data directory, which syncs once per batch of
+      # concurrent changes (group commit): with one caller at a time every
+      # batch is one change, so five changes must be five writes to the log,
+      # each followed by an fsync of the log before the next write -- a
+      # change acknowledged without a sync would show as two writes in a
+      # row, or a write with no sync after it.
+      - name: Verify data directory changes are synced before they return (strace)
+        run: |
+          strace -f -y -o build/dir-strace.log -e trace=pwrite64,fsync,fdatasync \
+            build/release/tests/persistence/ledgercore_persistence_tests \
+            --gtest_filter=DataDirectoryRequestTest.EachChangeIsSyncedBeforeItReturns > /dev/null
+          order=$(awk '
+            / = [0-9]+$/ && /pwrite64\(/ && /\/wal-[0-9]{20}>,/ && !/ = 0$/ { printf "write "; next }
+            / = 0$/ && /fsync\(/ && /\/wal-[0-9]{20}>\)/                   { printf "sync "; next }
+          ' build/dir-strace.log)
+          # Two account changes in the fixture, then the test's five.
+          expected="write sync write sync write sync write sync write sync write sync write sync "
+          echo "Observed: ${order}"
+          if [ "$order" != "$expected" ]; then
+            echo "::error::A data directory change returned before its log record was synced. Expected: ${expected}"
+            cat build/dir-strace.log
+            exit 1
+          fi
+
       - name: Check source tree is clean
         run: |
           changes=$(git status --porcelain)

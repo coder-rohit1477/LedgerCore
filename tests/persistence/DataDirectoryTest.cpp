@@ -18,6 +18,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <thread>
+#include <mutex>
+#include <map>
+#include <iostream>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -629,3 +634,238 @@ TEST_F(DataDirectoryRequestTest, ReversalsAndKeysSurviveTheLogAndACheckpoint) {
 
 } // namespace
 
+
+// ---------------------------------------------------------------------
+// Group commit: concurrent changes
+// ---------------------------------------------------------------------
+
+// One caller at a time: no change can share a sync, so each is written and
+// synced before it returns -- five changes, five syncs. (CI runs this under
+// strace and requires each write to the log to be followed by an fsync of
+// the log before the next write: no test can see a missing sync, since a
+// killed process does not lose the page cache.)
+TEST_F(DataDirectoryRequestTest, EachChangeIsSyncedBeforeItReturns) {
+    const auto data = open();
+    const std::uint64_t syncsBefore = data->syncCount();
+    data->addRootAccount(AccountCode("5000"), "Expenses", AccountType::Expense);
+    data->submit(sale(*data, 100), keyed("order-1"));
+    data->post(sale(*data, 200));
+    data->defineAccountingPeriod(Period(day(1), day(32)));
+    data->submit(sale(*data, 300), keyed("order-2"));
+    EXPECT_EQ(data->syncCount() - syncsBefore, 5u);
+    EXPECT_EQ(data->lastChange(), 2u + 5u);
+}
+
+class DataDirectoryConcurrencyTest : public DataDirectoryRequestTest {
+protected:
+    // Runs body(thread) on `threads` threads released together.
+    template <typename Body>
+    static void runTogether(int threads, Body body) {
+        std::atomic<int> ready{0};
+        std::vector<std::thread> running;
+        running.reserve(static_cast<std::size_t>(threads));
+        for (int t = 0; t < threads; ++t) {
+            running.emplace_back([&, t] {
+                ready.fetch_add(1);
+                while (ready.load() < threads) {
+                    std::this_thread::yield();
+                }
+                body(t);
+            });
+        }
+        for (std::thread& thread : running) {
+            thread.join();
+        }
+    }
+};
+
+// Many writers at once: every posting is made exactly once, durably, and
+// they share syncs -- fewer syncs than postings.
+TEST_F(DataDirectoryConcurrencyTest, ConcurrentPostingsShareSyncsAndAllSurviveReopening) {
+    constexpr int kThreads = 16;
+    constexpr int kEach = 25;
+    std::map<std::string, ledgercore::ledger::PostingId> ids;
+    std::mutex idsMutex;
+    std::string state;
+    std::uint64_t syncs = 0;
+    {
+        const auto data = open();
+        const std::uint64_t before = data->lastChange();
+        runTogether(kThreads, [&](int t) {
+            for (int i = 0; i < kEach; ++i) {
+                const std::string key = "t" + std::to_string(t) + "-" + std::to_string(i);
+                const auto outcome = data->submit(sale(*data, 100 + i), keyed(key));
+                EXPECT_FALSE(outcome.replayed) << key;
+                const std::lock_guard<std::mutex> guard(idsMutex);
+                ids.emplace(key, outcome.id);
+            }
+        });
+        ASSERT_EQ(ids.size(), static_cast<std::size_t>(kThreads * kEach));
+        EXPECT_EQ(data->lastChange(), before + kThreads * kEach);
+        EXPECT_EQ(data->ledger().postedEntries().size(), static_cast<std::size_t>(kThreads * kEach));
+        std::set<std::uint64_t> distinct;
+        for (const auto& [key, id] : ids) {
+            distinct.insert(id.value());
+        }
+        EXPECT_EQ(distinct.size(), ids.size());
+        syncs = data->syncCount();
+        EXPECT_GE(syncs, 1u);
+        EXPECT_LT(syncs, static_cast<std::uint64_t>(kThreads * kEach)) << "no two postings shared a sync";
+        state = snapshotOf(*data);
+    }
+    std::cout << "[ INFO     ] " << kThreads * kEach << " postings in " << syncs << " syncs\n";
+    const auto reopened = open();
+    EXPECT_EQ(snapshotOf(*reopened), state);  // what was served is what was durable
+    for (const auto& [key, id] : ids) {
+        const auto* found = reopened->ledger().findByIdempotencyKey(ledgercore::ledger::IdempotencyKey(key));
+        ASSERT_NE(found, nullptr) << key;
+        EXPECT_EQ(found->id(), id) << key;
+    }
+}
+
+// The same request sent by many clients at once -- retries racing each
+// other, possibly in the same batch -- is posted once; everyone gets its id.
+TEST_F(DataDirectoryConcurrencyTest, ConcurrentRetriesOfOneKeyPostItExactlyOnce) {
+    constexpr int kThreads = 16;
+    const auto data = open();
+    std::vector<std::optional<ledgercore::posting::PostingOutcome>> outcomes(kThreads);
+    std::atomic<int> answeredTooSoon{0};
+    runTogether(kThreads, [&](int t) {
+        const auto outcome = data->submit(sale(*data, 500), keyed("order-1"));
+        outcomes[static_cast<std::size_t>(t)] = outcome;
+        // Answered -- replay or not -- only once the posting it names is
+        // durable, so it is already in the ledger readers see.
+        const auto readLock = data->lockForReading();
+        if (data->ledger().findPosting(outcome.id) == nullptr) {
+            ++answeredTooSoon;
+        }
+    });
+    EXPECT_EQ(answeredTooSoon.load(), 0);
+    int made = 0;
+    for (const auto& outcome : outcomes) {
+        ASSERT_TRUE(outcome.has_value());
+        made += outcome->replayed ? 0 : 1;
+        EXPECT_EQ(outcome->id, outcomes[0]->id);
+    }
+    EXPECT_EQ(made, 1);
+    EXPECT_EQ(data->ledger().postedEntries().size(), 1u);
+}
+
+// Writers take turns in arrival order: under sustained contention every
+// one of them makes progress. (A plain mutex let one thread take it back
+// again and again while others completed nothing for seconds.)
+TEST_F(DataDirectoryConcurrencyTest, EveryConcurrentWriterGetsItsTurn) {
+    constexpr int kThreads = 8;
+    constexpr int kTotal = 400;
+    const auto data = open();
+    std::atomic<int> started{0};
+    std::vector<int> completed(kThreads, 0);
+    runTogether(kThreads, [&](int t) {
+        for (int i = 0; started.fetch_add(1) < kTotal; ++i) {
+            data->submit(sale(*data, 100), keyed("t" + std::to_string(t) + "-" + std::to_string(i)));
+            ++completed[static_cast<std::size_t>(t)];
+        }
+    });
+    const int fewest = *std::min_element(completed.begin(), completed.end());
+    const int most = *std::max_element(completed.begin(), completed.end());
+    std::cout << "[ INFO     ] postings per writer: fewest " << fewest << ", most " << most << "\n";
+    // A fair share is 50 each; a quarter of it is a wide margin for
+    // scheduling noise, and far from starvation.
+    EXPECT_GE(fewest, kTotal / kThreads / 4);
+}
+
+// A request built during its turn sees every change before it, durable or
+// not. Each builder records how many postings it saw; a posting's id is its
+// position, so it must have seen exactly id - 1 of them -- including those
+// other threads made moments earlier, still waiting for their sync. Each
+// thread then reverses its posting, built the same way.
+TEST_F(DataDirectoryConcurrencyTest, RequestsAreBuiltAgainstChangesNotYetDurable) {
+    constexpr int kThreads = 8;
+    constexpr int kEach = 15;
+    std::string state;
+    std::atomic<int> mismatches{0};
+    {
+        const auto data = open();
+        runTogether(kThreads, [&](int t) {
+            for (int i = 0; i < kEach; ++i) {
+                const std::string key = "t" + std::to_string(t) + "-" + std::to_string(i);
+                std::size_t seen = 0;
+                const auto original = data->submit(
+                    [&](const ledgercore::domain::ChartOfAccounts& chart, const ledgercore::ledger::Ledger& ledger) {
+                        seen = ledger.postedEntries().size();
+                        const Money amount = usd(100 + i);
+                        return DataDirectory::PostingRequest{
+                            JournalEntry::create(day(1), "Sale " + key,
+                                                 {JournalEntryLine::debit(chart.findByCode(AccountCode("1000"))->id(), amount),
+                                                  JournalEntryLine::credit(chart.findByCode(AccountCode("4000"))->id(), amount)}),
+                            keyed(key)};
+                    });
+                if (original.id.value() != seen + 1) {
+                    ++mismatches;
+                }
+                const auto reversal = data->submit(
+                    [&](const ledgercore::domain::ChartOfAccounts&, const ledgercore::ledger::Ledger& ledger) {
+                        ledgercore::ledger::PostingMetadata metadata = keyed("undo-" + key);
+                        metadata.reverses = original.id;
+                        return DataDirectory::PostingRequest{
+                            ledgercore::posting::reversalOf(ledger, original.id, day(2), "Undo " + key), metadata};
+                    });
+                EXPECT_FALSE(reversal.replayed);
+                const auto readLock = data->lockForReading();  // other threads' changes are being made
+                EXPECT_EQ(data->ledger().reversalOf(original.id), reversal.id) << key;
+            }
+        });
+        EXPECT_EQ(mismatches.load(), 0) << "a request was built without seeing every posting before it";
+        EXPECT_EQ(data->ledger().postedEntries().size(), static_cast<std::size_t>(2 * kThreads * kEach));
+        state = snapshotOf(*data);
+    }
+    EXPECT_EQ(snapshotOf(*open()), state);
+}
+
+#ifndef _WIN32
+// The log fails while many changes are in flight: every change not yet
+// durable fails (its outcome unknown), the directory stops, and reopening
+// recovers every change that was acknowledged -- and nothing that was
+// never sent.
+TEST_F(DataDirectoryConcurrencyTest, ALogFailureDuringConcurrentWritesLosesNothingAcknowledged) {
+    constexpr int kThreads = 8;
+    std::set<std::string> acknowledged;
+    std::set<std::string> sent;
+    std::mutex keysMutex;
+    {
+        const auto data = open();
+        const auto logSize = static_cast<rlim_t>(fs::file_size(path_ / logFile(1)));
+        const ScopedFileSizeLimit limit(logSize + 6000);  // room for some dozens of postings, then EFBIG
+        runTogether(kThreads, [&](int t) {
+            for (int i = 0;; ++i) {
+                const std::string key = "t" + std::to_string(t) + "-" + std::to_string(i);
+                {
+                    const std::lock_guard<std::mutex> guard(keysMutex);
+                    sent.insert(key);
+                }
+                try {
+                    data->submit(sale(*data, 100), keyed(key));
+                } catch (const PersistenceException&) {
+                    return;  // unknown outcome; the directory is broken from here on
+                }
+                const std::lock_guard<std::mutex> guard(keysMutex);
+                acknowledged.insert(key);
+            }
+        });
+        EXPECT_TRUE(data->isBroken());
+    }
+    ASSERT_FALSE(acknowledged.empty());
+    const auto reopened = open();
+    std::set<std::string> recovered;
+    for (const auto& posted : reopened->ledger().postedEntries()) {
+        recovered.insert(posted.idempotencyKey()->value());
+    }
+    for (const std::string& key : acknowledged) {
+        EXPECT_EQ(recovered.count(key), 1u) << "acknowledged but lost: " << key;
+    }
+    for (const std::string& key : recovered) {
+        EXPECT_EQ(sent.count(key), 1u) << "recovered but never sent: " << key;
+    }
+    std::cout << "[ INFO     ] " << acknowledged.size() << " acknowledged, " << recovered.size() << " recovered\n";
+}
+#endif

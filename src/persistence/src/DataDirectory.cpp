@@ -4,6 +4,9 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <fstream>
 #include <optional>
 #include <mutex>
@@ -17,10 +20,12 @@
 #include "ledgercore/domain/DomainExceptions.h"
 #include "ledgercore/persistence/PersistenceExceptions.h"
 #include "ledgercore/posting/PostingEngine.h"
+#include "ledgercore/posting/PostingExceptions.h"
 
 #include "ChangeRecord.h"
 #include "DurableFile.h"
 #include "PlatformFile.h"
+#include "WalFormat.h"
 #include "WriteAheadLog.h"
 
 namespace ledgercore::persistence {
@@ -115,14 +120,81 @@ void removeQuietly(const fs::path& path) noexcept {
     fs::remove(path, ignored);
 }
 
+// A mutex granted strictly in the order lock() was called: each waiter
+// waits on its own condition variable, and unlock() hands the mutex
+// directly to the longest waiter, so no thread can be overtaken
+// indefinitely (std::mutex makes no such promise, and under contention a
+// thread that releases it usually takes it straight back).
+class FifoMutex {
+public:
+    void lock() {
+        std::unique_lock<std::mutex> guard(mutex_);
+        if (!held_ && waiters_.empty()) {
+            held_ = true;
+            return;
+        }
+        std::condition_variable myTurn;
+        waiters_.push_back(&myTurn);
+        myTurn.wait(guard, [&] { return !held_ && waiters_.front() == &myTurn; });
+        waiters_.pop_front();
+        held_ = true;
+    }
+
+    void unlock() {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        held_ = false;
+        if (!waiters_.empty()) {
+            waiters_.front()->notify_one();
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::deque<std::condition_variable*> waiters_;
+    bool held_ = false;
+};
+
+// A change made to the working copy, waiting to be written and synced.
+struct PendingRecord {
+    std::uint64_t sequence;
+    std::string payload;
+};
+
 } // namespace
+
+struct DataDirectory::Pipeline {
+    FifoMutex turns;  // one change at a time, in arrival order
+
+    std::mutex mutex;  // guards everything below
+    std::condition_variable committed;
+    std::vector<PendingRecord> pending;  // queued, in sequence order, not yet written
+    std::uint64_t queued = 0;            // the last change queued (made to the working copy)
+    std::uint64_t durable = 0;           // the last change durable and in the durable copy
+    bool syncing = false;                // a leader is writing, syncing and replaying
+    bool failed = false;                 // a write, sync, or replay failed: no more of them
+};
+
+// The turn: the only change being checked, made to the working copy, and
+// queued.
+class DataDirectory::Turn {
+public:
+    explicit Turn(Pipeline& pipeline) : pipeline_(pipeline) { pipeline_.turns.lock(); }
+    ~Turn() { pipeline_.turns.unlock(); }
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+    Turn(Turn&&) = delete;
+    Turn& operator=(Turn&&) = delete;
+
+private:
+    Pipeline& pipeline_;
+};
 
 // ---------------------------------------------------------------------
 // Opening and recovery
 // ---------------------------------------------------------------------
 
 DataDirectory::DataDirectory(fs::path directory, std::unique_ptr<detail::LockedFile> lock)
-    : directory_(std::move(directory)), lock_(std::move(lock)) {}
+    : directory_(std::move(directory)), lock_(std::move(lock)), pipeline_(std::make_unique<Pipeline>()) {}
 
 DataDirectory::~DataDirectory() = default;
 
@@ -193,8 +265,11 @@ std::unique_ptr<DataDirectory> DataDirectory::open(const fs::path& directory, co
         }
     }
 
-    opened->state_ = load(directory / snapshotName(snapshotSequence));
-    opened->snapshotSequence_ = snapshotSequence;
+    // Two identical copies: see "Threads and group commit" in the header.
+    const fs::path snapshotPath = directory / snapshotName(snapshotSequence);
+    opened->durable_ = load(snapshotPath);
+    opened->working_ = load(snapshotPath);
+    opened->snapshotSequence_.store(snapshotSequence, std::memory_order_release);
 
     // A checkpoint can stop after writing its snapshot but before
     // creating the next log; then there are no changes after it yet.
@@ -209,8 +284,9 @@ std::unique_ptr<DataDirectory> DataDirectory::open(const fs::path& directory, co
     }
     for (const detail::WalRecord& record : recovered.records) {
         try {
-            detail::applyChange(record.payload, *opened->state_.chart, *opened->state_.ledger,
-                                *opened->state_.computedAccounts);
+            for (LoadedSession* copy : {&opened->durable_, &opened->working_}) {
+                detail::applyChange(record.payload, *copy->chart, *copy->ledger, *copy->computedAccounts);
+            }
         } catch (const PersistenceException& e) {
             throw WalCorruptionException("change " + std::to_string(record.sequence) + " in " + logPath.u8string()
                                          + " cannot be replayed: " + e.what());
@@ -220,6 +296,10 @@ std::unique_ptr<DataDirectory> DataDirectory::open(const fs::path& directory, co
         }
     }
     opened->log_ = std::move(recovered.log);
+    const std::uint64_t last = opened->log_->nextSequence() - 1;
+    opened->pipeline_->queued = last;
+    opened->pipeline_->durable = last;
+    opened->durableSequence_.store(last, std::memory_order_release);
     opened->replayedChanges_ = recovered.records.size();
     opened->discardedTailBytes_ = recovered.discardedTailBytes;
 
@@ -241,65 +321,184 @@ std::unique_ptr<DataDirectory> DataDirectory::open(const fs::path& directory, co
 // Changes
 // ---------------------------------------------------------------------
 
-std::uint64_t DataDirectory::lastChange() const noexcept {
-    return log_->nextSequence() - 1;
-}
-
 void DataDirectory::ensureUsable() const {
-    if (broken_) {
+    if (isBroken()) {
         throw PersistenceException("data directory " + directory_.u8string()
                                    + " refuses changes after an earlier failure; reopen it to recover");
     }
 }
 
+void DataDirectory::fail() noexcept {
+    broken_.store(true, std::memory_order_release);
+    {
+        const std::lock_guard<std::mutex> guard(pipeline_->mutex);
+        pipeline_->failed = true;
+    }
+    pipeline_->committed.notify_all();
+}
+
+std::uint64_t DataDirectory::lastQueued() const {
+    const std::lock_guard<std::mutex> guard(pipeline_->mutex);
+    return pipeline_->queued;
+}
+
 template <typename Apply>
-decltype(auto) DataDirectory::logThenApply(const std::string& record, Apply&& apply) {
-    ensureUsable();
+std::uint64_t DataDirectory::applyThenQueue(std::string record, Apply&& apply) {
+    // Refused here, during the turn, so a change the log cannot take is
+    // rejected like any other, without stopping the directory.
+    if (record.size() > detail::kMaxWalPayloadSize) {
+        throw PersistenceException("write-ahead log record of " + std::to_string(record.size())
+                                   + " bytes exceeds the maximum of " + std::to_string(detail::kMaxWalPayloadSize));
+    }
+    const std::uint64_t sequence = lastQueued() + 1;
+    if (sequence == 0) {
+        throw PersistenceException("data directory " + directory_.u8string() + " has used every sequence number");
+    }
+    // Every change is all-or-nothing: if this throws, the working copy is
+    // unchanged and nothing is queued.
+    std::forward<Apply>(apply)();
     try {
-        log_->append(record);
+        const std::lock_guard<std::mutex> guard(pipeline_->mutex);
+        pipeline_->pending.push_back(PendingRecord{sequence, std::move(record)});
+        pipeline_->queued = sequence;
     } catch (...) {
-        // An oversized record leaves the log usable; a failed write or
-        // sync leaves its outcome unknown.
-        broken_ = log_->isBroken();
+        fail();  // made to the working copy but not queued: the copies have diverged
         throw;
     }
-    try {
-        // Durable from here on, so readers may now see it: they wait only
-        // for the in-memory step, never for the sync above.
-        const std::unique_lock<std::shared_mutex> exclusive(stateMutex_);
-        return apply();
-    } catch (...) {
-        broken_ = true;  // logged but not made: the ledger is behind its log
-        throw;
+    return sequence;
+}
+
+void DataDirectory::waitUntilDurable(std::uint64_t sequence) {
+    Pipeline& pipeline = *pipeline_;
+    std::unique_lock<std::mutex> guard(pipeline.mutex);
+    while (pipeline.durable < sequence) {
+        if (pipeline.failed) {
+            throw PersistenceException("data directory " + directory_.u8string()
+                                       + " failed before this change was durable: whether it was made is unknown; "
+                                         "reopen the directory to recover");
+        }
+        if (pipeline.syncing) {
+            pipeline.committed.wait(guard);
+            continue;
+        }
+
+        // Lead: write every change queued so far, then one sync for all.
+        pipeline.syncing = true;
+        const std::uint64_t target = pipeline.queued;
+        std::vector<PendingRecord> batch = std::move(pipeline.pending);
+        pipeline.pending.clear();
+        guard.unlock();
+
+        std::exception_ptr failure;
+        try {
+            // Written here, by the leader, not during each change's turn: on
+            // some file systems (APFS with F_FULLFSYNC) a write to the log
+            // waits for a sync of it in progress, which would stall every
+            // turn behind it for the length of a sync.
+            std::vector<std::string_view> payloads;
+            payloads.reserve(batch.size());
+            for (const PendingRecord& record : batch) {
+                payloads.emplace_back(record.payload);
+            }
+            const std::uint64_t first = log_->writeAll(payloads);
+            if (!batch.empty() && first != batch.front().sequence) {
+                throw std::logic_error("the log numbered change " + std::to_string(batch.front().sequence) + " as "
+                                       + std::to_string(first));
+            }
+            log_->sync();
+            syncCount_.fetch_add(1, std::memory_order_acq_rel);
+            // Durable: now readers may see it. They wait only for this
+            // replay into the durable copy, never for the write or sync.
+            const std::unique_lock<std::shared_mutex> exclusive(stateMutex_);
+            for (const PendingRecord& record : batch) {
+                try {
+                    detail::applyChange(record.payload, *durable_.chart, *durable_.ledger,
+                                        *durable_.computedAccounts);
+                } catch (const std::exception& e) {
+                    // Made to the working copy but not reproducible from its
+                    // record: a defect, never a request's fault.
+                    throw PersistenceException("change " + std::to_string(record.sequence)
+                                               + " is durable but could not be replayed into the ledger: "
+                                               + e.what());
+                }
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+
+        guard.lock();
+        pipeline.syncing = false;
+        if (failure) {
+            pipeline.failed = true;
+            broken_.store(true, std::memory_order_release);
+            pipeline.committed.notify_all();
+            std::rethrow_exception(failure);
+        }
+        pipeline.durable = target;
+        durableSequence_.store(target, std::memory_order_release);
+        pipeline.committed.notify_all();
     }
+}
+
+const domain::Account& DataDirectory::durableAccount(const domain::AccountCode& code) const {
+    const auto readLock = lockForReading();
+    const domain::Account* account = durable_.chart->findByCode(code);
+    if (account == nullptr) {
+        throw std::logic_error("account " + code.value() + " is durable but missing from the ledger");
+    }
+    return *account;  // accounts are never removed, so this stays valid
 }
 
 const domain::Account& DataDirectory::addRootAccount(domain::AccountCode code, std::string name,
                                                      domain::AccountType type) {
-    ensureUsable();
-    domain::ChartOfAccounts& chart = *state_.chart;
-    chart.checkCanAddRootAccount(code, name);
-    const std::string record = detail::encodeRootAccount(code, name, type);
-    return logThenApply(record, [&]() -> const domain::Account& {
-        return chart.addRootAccount(std::move(code), std::move(name), type);
-    });
+    const domain::AccountCode added = code;
+    std::uint64_t sequence = 0;
+    {
+        const Turn turn(*pipeline_);
+        ensureUsable();
+        domain::ChartOfAccounts& chart = *working_.chart;
+        chart.checkCanAddRootAccount(code, name);
+        std::string record = detail::encodeRootAccount(code, name, type);
+        sequence = applyThenQueue(std::move(record), [&] { chart.addRootAccount(std::move(code), std::move(name), type); });
+    }
+    waitUntilDurable(sequence);
+    return durableAccount(added);
 }
 
 const domain::Account& DataDirectory::addChildAccount(const domain::Account& parent, domain::AccountCode code,
                                                       std::string name) {
-    ensureUsable();
-    domain::ChartOfAccounts& chart = *state_.chart;
-    posting::checkCanAddChildAccount(chart, *state_.ledger, parent, code, name);
-    // The check established that parent belongs to chart, so this finds
-    // parent itself -- the chart's own, mutable Account.
-    domain::Account* owned = chart.findByCode(parent.code());
-    if (owned != &parent) {
-        throw std::logic_error("posting::checkCanAddChildAccount() accepted a parent from another chart");
+    {
+        // parent must be one of chart()'s accounts: refused exactly as
+        // posting::addChildAccount() refuses a parent from another chart.
+        const auto readLock = lockForReading();
+        if (durable_.chart->findById(parent.id()) != &parent) {
+            durable_.chart->checkCanAddChildAccount(parent, code, name);
+            throw std::logic_error("ChartOfAccounts::checkCanAddChildAccount() accepted a parent from another chart");
+        }
     }
-    const std::string record = detail::encodeChildAccount(parent.code(), code, name);
-    return logThenApply(record, [&]() -> const domain::Account& {
-        return posting::addChildAccount(chart, *state_.ledger, *owned, std::move(code), std::move(name));
-    });
+    return addChildAccount(parent.code(), std::move(code), std::move(name));
+}
+
+const domain::Account& DataDirectory::addChildAccount(const domain::AccountCode& parentCode, domain::AccountCode code,
+                                                      std::string name) {
+    const domain::AccountCode added = code;
+    std::uint64_t sequence = 0;
+    {
+        const Turn turn(*pipeline_);
+        ensureUsable();
+        domain::ChartOfAccounts& chart = *working_.chart;
+        domain::Account* parent = chart.findByCode(parentCode);
+        if (parent == nullptr) {
+            throw posting::AccountNotFoundException("No account found with code " + parentCode.value());
+        }
+        posting::checkCanAddChildAccount(chart, *working_.ledger, *parent, code, name);
+        std::string record = detail::encodeChildAccount(parentCode, code, name);
+        sequence = applyThenQueue(std::move(record), [&] {
+            posting::addChildAccount(chart, *working_.ledger, *parent, std::move(code), std::move(name));
+        });
+    }
+    waitUntilDurable(sequence);
+    return durableAccount(added);
 }
 
 ledger::PostingId DataDirectory::post(const domain::JournalEntry& entry) {
@@ -308,39 +507,82 @@ ledger::PostingId DataDirectory::post(const domain::JournalEntry& entry) {
 
 posting::PostingOutcome DataDirectory::submit(const domain::JournalEntry& entry,
                                               const ledger::PostingMetadata& metadata) {
-    ensureUsable();
-    if (metadata.recordedAt.has_value()) {
-        throw std::invalid_argument("DataDirectory::submit: recordedAt is the directory's to set, not the caller's");
+    return submit([&](const domain::ChartOfAccounts&, const ledger::Ledger&) {
+        return PostingRequest{entry, metadata};
+    });
+}
+
+posting::PostingOutcome DataDirectory::submit(const BuildPosting& build) {
+    std::optional<posting::PostingOutcome> outcome;
+    std::uint64_t durableAfter = 0;
+    {
+        const Turn turn(*pipeline_);
+        ensureUsable();
+        const PostingRequest request = build(*working_.chart, *working_.ledger);
+        if (request.metadata.recordedAt.has_value()) {
+            throw std::invalid_argument("DataDirectory::submit: recordedAt is the directory's to set, not the caller's");
+        }
+        if (const std::optional<ledger::PostingId> earlier =
+                posting::findReplay(request.entry, request.metadata, *working_.ledger)) {
+            // The earlier posting may itself be waiting for its sync: answer
+            // only once everything queued so far is durable.
+            outcome = posting::PostingOutcome{*earlier, /*replayed=*/true};
+            durableAfter = lastQueued();
+        } else {
+            ledger::PostingMetadata recorded = request.metadata;
+            recorded.recordedAt = working_.ledger->nextRecordedAt(clock_());
+            posting::PreparedPosting prepared =
+                posting::prepare(request.entry, recorded, *working_.chart, *working_.ledger);
+            std::string record = detail::encodeJournalEntry(request.entry, recorded, *working_.chart);
+            durableAfter = applyThenQueue(std::move(record), [&] {
+                outcome = posting::PostingOutcome{
+                    posting::commit(std::move(prepared), *working_.chart, *working_.ledger), /*replayed=*/false};
+            });
+        }
     }
-    if (const std::optional<ledger::PostingId> earlier = posting::findReplay(entry, metadata, *state_.ledger)) {
-        return posting::PostingOutcome{*earlier, /*replayed=*/true};
+    waitUntilDurable(durableAfter);
+    if (!outcome.has_value()) {
+        throw std::logic_error("DataDirectory::submit: a request was neither replayed nor posted");
     }
-    ledger::PostingMetadata recorded = metadata;
-    recorded.recordedAt = state_.ledger->nextRecordedAt(clock_());
-    posting::PreparedPosting prepared = posting::prepare(entry, recorded, *state_.chart, *state_.ledger);
-    const std::string record = detail::encodeJournalEntry(entry, recorded, *state_.chart);
-    const ledger::PostingId id = logThenApply(
-        record, [&] { return posting::commit(std::move(prepared), *state_.chart, *state_.ledger); });
-    return posting::PostingOutcome{id, /*replayed=*/false};
+    return *outcome;
 }
 
 void DataDirectory::defineAccountingPeriod(const domain::Period& period) {
-    ensureUsable();
-    state_.ledger->checkCanDefineAccountingPeriod(period);
-    logThenApply(detail::encodeDefinePeriod(period), [&] { state_.ledger->defineAccountingPeriod(period); });
+    std::uint64_t sequence = 0;
+    {
+        const Turn turn(*pipeline_);
+        ensureUsable();
+        working_.ledger->checkCanDefineAccountingPeriod(period);
+        sequence = applyThenQueue(detail::encodeDefinePeriod(period),
+                                  [&] { working_.ledger->defineAccountingPeriod(period); });
+    }
+    waitUntilDurable(sequence);
 }
 
 void DataDirectory::closeAccountingPeriod(const domain::Period& period) {
-    ensureUsable();
-    state_.ledger->checkCanCloseAccountingPeriod(period);
-    logThenApply(detail::encodeClosePeriod(period), [&] { state_.ledger->closeAccountingPeriod(period); });
+    std::uint64_t sequence = 0;
+    {
+        const Turn turn(*pipeline_);
+        ensureUsable();
+        working_.ledger->checkCanCloseAccountingPeriod(period);
+        sequence = applyThenQueue(detail::encodeClosePeriod(period),
+                                  [&] { working_.ledger->closeAccountingPeriod(period); });
+    }
+    waitUntilDurable(sequence);
 }
 
 void DataDirectory::defineComputedAccount(formula::ComputedAccountName name, std::string formulaSource) {
-    ensureUsable();
-    state_.computedAccounts->checkCanDefine(name, formulaSource);
-    const std::string record = detail::encodeComputedDefinition(name, formulaSource);
-    logThenApply(record, [&] { state_.computedAccounts->define(std::move(name), std::move(formulaSource)); });
+    std::uint64_t sequence = 0;
+    {
+        const Turn turn(*pipeline_);
+        ensureUsable();
+        working_.computedAccounts->checkCanDefine(name, formulaSource);
+        std::string record = detail::encodeComputedDefinition(name, formulaSource);
+        sequence = applyThenQueue(std::move(record), [&] {
+            working_.computedAccounts->define(std::move(name), std::move(formulaSource));
+        });
+    }
+    waitUntilDurable(sequence);
 }
 
 // ---------------------------------------------------------------------
@@ -348,22 +590,28 @@ void DataDirectory::defineComputedAccount(formula::ComputedAccountName name, std
 // ---------------------------------------------------------------------
 
 bool DataDirectory::checkpoint() {
+    // Holding the turn, no change can start; once every change queued is
+    // durable, the two copies are identical and nothing uses the log.
+    const Turn turn(*pipeline_);
     ensureUsable();
+    waitUntilDurable(lastQueued());
     const std::uint64_t last = lastChange();
-    if (last == snapshotSequence_) {
+    const std::uint64_t previous = lastCheckpoint();
+    if (last == previous) {
         return false;
     }
 
     const fs::path snapshotPath = directory_ / snapshotName(last);
     try {
-        save(*state_.chart, *state_.ledger, *state_.computedAccounts, snapshotPath);
+        const auto readLock = lockForReading();
+        save(*durable_.chart, *durable_.ledger, *durable_.computedAccounts, snapshotPath);
     } catch (...) {
         // Once snapshot-<last> exists, opening takes it as the newest
         // snapshot and this log as superseded: nothing more may be
         // appended to it. (If it does not exist, nothing has changed.)
         std::error_code error;
         if (fs::exists(snapshotPath, error) || error) {
-            broken_ = true;
+            fail();
         }
         throw;
     }
@@ -374,13 +622,12 @@ bool DataDirectory::checkpoint() {
         detail::createWal(nextLogPath, last + 1);
         nextLog = std::move(detail::openWal(nextLogPath).log);
     } catch (...) {
-        broken_ = true;  // as above: the snapshot exists
+        fail();  // as above: the snapshot exists
         throw;
     }
 
-    const std::uint64_t previous = snapshotSequence_;
     log_ = std::move(nextLog);  // closes the superseded log (Windows cannot remove an open file)
-    snapshotSequence_ = last;
+    snapshotSequence_.store(last, std::memory_order_release);
     // Superseded. A file not removed here is removed by the next open.
     removeQuietly(directory_ / logName(previous + 1));
     removeQuietly(directory_ / snapshotName(previous));
