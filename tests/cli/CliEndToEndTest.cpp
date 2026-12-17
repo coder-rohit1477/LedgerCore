@@ -585,7 +585,7 @@ TEST(CliEndToEndTest, CloseIntoNonEquityOrUnknownAccountIsRejected) {
     EXPECT_EQ(badDate.exitCode, 1);
 }
 
-TEST(CliEndToEndTest, ClosedSessionSavesAsV2AndReloadsWithSameReports) {
+TEST(CliEndToEndTest, ClosedSessionSavesAndReloadsWithSameReports) {
     const std::string snapshotPath = uniqueTempPath("closed_snapshot");
     const RunResult result = runRepl(std::string(kYearOneScript)
                                      + "close --retained-earnings 3100 --as-of 2027-01-01\n"
@@ -600,7 +600,8 @@ TEST(CliEndToEndTest, ClosedSessionSavesAsV2AndReloadsWithSameReports) {
     std::remove(snapshotPath.c_str());
 
     EXPECT_EQ(result.exitCode, 0);
-    EXPECT_EQ(header, "LEDGERCORE-SNAPSHOT v2");
+    // v5, not v2: the CLI records when each entry was posted.
+    EXPECT_EQ(header, "LEDGERCORE-SNAPSHOT v5");
     EXPECT_EQ(result.output.find("error:"), std::string::npos) << result.output;
     const std::size_t is = result.output.find("Income Statement (USD)");
     ASSERT_NE(is, std::string::npos);
@@ -685,7 +686,7 @@ TEST(CliEndToEndTest, ClosedPeriodSurvivesSaveAndLoad) {
     std::remove(snapshotPath.c_str());
 
     EXPECT_EQ(result.exitCode, 0);
-    EXPECT_EQ(header, "LEDGERCORE-SNAPSHOT v3");
+    EXPECT_EQ(header, "LEDGERCORE-SNAPSHOT v5");  // v3 for its periods, v5 for recorded times
     EXPECT_NE(result.output.find("Loaded LedgerCore session from"), std::string::npos) << result.output;
     EXPECT_NE(result.output.find("2026-01-01  2027-01-01  closed"), std::string::npos) << result.output;
     EXPECT_NE(result.output.find("into closed accounting period"), std::string::npos);

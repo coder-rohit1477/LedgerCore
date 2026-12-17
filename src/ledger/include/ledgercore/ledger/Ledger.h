@@ -145,6 +145,23 @@ public:
     // computed balances or period checks may no longer hold.
     std::uint64_t revision() const noexcept { return revision_; }
 
+    // The latest PostingMetadata::recordedAt of any posting, if any has
+    // one. posting::prepare() refuses an earlier one, so recorded times
+    // never go backwards in posting order.
+    const std::optional<std::chrono::system_clock::time_point>& latestRecordedAt() const noexcept {
+        return latestRecordedAt_;
+    }
+
+    // The time to record for the next posting, given the clock's reading
+    // now: now truncated to whole microseconds, but at least 1 us after
+    // latestRecordedAt(). So recorded times strictly increase even when
+    // the wall clock steps back (an NTP correction) or two postings fall
+    // within one microsecond. Microseconds because every platform's
+    // system_clock represents them exactly (nanoseconds on Linux,
+    // 100 ns on Windows, microseconds on macOS): a recorded time written
+    // on one platform must load exactly on another.
+    std::chrono::system_clock::time_point nextRecordedAt(std::chrono::system_clock::time_point now) const;
+
 private:
     friend PostingId posting::commit(posting::PreparedPosting&& prepared,
                                      const domain::ChartOfAccounts& chart,
@@ -172,6 +189,7 @@ private:
     std::uint64_t nextPostingId_ = 1;
     std::size_t closingEntryCount_ = 0;
     std::uint64_t revision_ = 0;
+    std::optional<std::chrono::system_clock::time_point> latestRecordedAt_;
 };
 
 } // namespace ledgercore::ledger

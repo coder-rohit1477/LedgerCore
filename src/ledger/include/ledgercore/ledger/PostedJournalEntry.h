@@ -28,6 +28,18 @@ class PostedJournalEntry {
 public:
     PostingId id() const noexcept { return id_; }
     const domain::JournalEntry& entry() const noexcept { return entry_; }
+
+    // When the ledger recorded this posting, if known (see
+    // PostingMetadata::recordedAt): durable, so the same across a save and
+    // load, a restart, or a crash.
+    const std::optional<std::chrono::system_clock::time_point>& recordedAt() const noexcept {
+        return metadata_.recordedAt;
+    }
+
+    // The time this PostedJournalEntry object was created in the current
+    // process: never saved, so after a load or a restart it is the time of
+    // the replay, not of the posting. Kept only for compatibility.
+    [[deprecated("not durable: it changes across a load or a restart; use recordedAt()")]]
     std::chrono::system_clock::time_point postedAt() const noexcept { return postedAt_; }
 
     // The idempotency key the posting request carried, if any.

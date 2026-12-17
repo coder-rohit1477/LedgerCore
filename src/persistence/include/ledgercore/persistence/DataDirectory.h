@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <shared_mutex>
 #include <string>
@@ -79,6 +80,11 @@ class WriteAheadLog;
 // fail only when saved.
 class DataDirectory {
 public:
+    // Where a data directory reads the time it records with each posting
+    // (PostingMetadata::recordedAt). Injectable so tests can step it --
+    // including backwards.
+    using Clock = std::function<std::chrono::system_clock::time_point()>;
+
     // Opens directory, recovering the ledger from its newest snapshot and
     // log. A directory that does not exist, or is empty, is created and
     // initialized with an empty ledger in currencyIfNew (ignored for an
@@ -88,8 +94,9 @@ public:
     // or snapshots are inconsistent or a logged change cannot be replayed;
     // and whatever load() throws for an unreadable snapshot. A torn final
     // log record -- a change whose call never returned -- is removed.
+    // clock: see Clock; empty means std::chrono::system_clock::now.
     static std::unique_ptr<DataDirectory> open(const std::filesystem::path& directory,
-                                               const domain::Currency& currencyIfNew);
+                                               const domain::Currency& currencyIfNew, Clock clock = {});
 
     ~DataDirectory();
     DataDirectory(const DataDirectory&) = delete;
@@ -122,6 +129,13 @@ public:
     // log), including one whose success was never reported because the
     // process stopped. Anything else is posted and logged like post(),
     // with its metadata.
+    //
+    // Every new posting (post() and close too) is recorded at
+    // ledger().nextRecordedAt(clock()): read once, before the record is
+    // logged, and logged with it, so replaying the log after a crash
+    // reproduces it exactly. The directory, not the caller, says when it
+    // recorded a change: metadata.recordedAt must be empty
+    // (std::invalid_argument otherwise). A replay keeps the original time.
     posting::PostingOutcome submit(const domain::JournalEntry& entry, const ledger::PostingMetadata& metadata);
     void defineAccountingPeriod(const domain::Period& period);
     void closeAccountingPeriod(const domain::Period& period);
@@ -162,6 +176,7 @@ private:
 
     std::filesystem::path directory_;
     std::unique_ptr<detail::LockedFile> lock_;
+    Clock clock_;
     LoadedSession state_;
     std::unique_ptr<detail::WriteAheadLog> log_;
     std::uint64_t snapshotSequence_ = 0;

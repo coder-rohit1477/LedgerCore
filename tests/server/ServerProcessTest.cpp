@@ -354,6 +354,7 @@ TEST_F(ServerProcessTest, KilledUnderLoadEveryKeyIsPostedExactlyOnce) {
         long long id;
         int status;
         std::string amount;
+        std::string recordedAt;
     };
     std::mutex mutex;
     std::map<std::string, Acknowledgement> acknowledged;
@@ -374,12 +375,13 @@ TEST_F(ServerProcessTest, KilledUnderLoadEveryKeyIsPostedExactlyOnce) {
                     const auto result =
                         client.Post("/v1/entries", {{"Idempotency-Key", key}}, entryBody(amount), "application/json");
                     if (result && (result->status == 201 || result->status == 200)) {
-                        const long long id = json::parse(result->body).at("id").get<long long>();
+                        const json body = json::parse(result->body);
                         if (result->status == 200) {
                             ++replays;
                         }
                         const std::lock_guard<std::mutex> lock(mutex);
-                        acknowledged[key] = Acknowledgement{id, result->status, amount};
+                        acknowledged[key] = Acknowledgement{body.at("id").get<long long>(), result->status, amount,
+                                                            body.at("recorded_at").get<std::string>()};
                         ++acknowledgedCount;
                         break;
                     }
@@ -417,6 +419,12 @@ TEST_F(ServerProcessTest, KilledUnderLoadEveryKeyIsPostedExactlyOnce) {
 
     const std::vector<json> entries = allEntries(port);
     EXPECT_EQ(entries.size(), static_cast<std::size_t>(kKeys));
+    // Recorded times strictly increase in posting order, across four
+    // crashes and restarts (fixed-width, so they compare as strings).
+    for (std::size_t i = 1; i < entries.size(); ++i) {
+        EXPECT_LT(entries[i - 1].at("recorded_at").get<std::string>(), entries[i].at("recorded_at").get<std::string>())
+            << "entries " << i << " and " << i + 1;
+    }
     std::map<std::string, json> byKey;
     for (const json& entry : entries) {
         const std::string key = entry.at("idempotency_key").get<std::string>();
@@ -428,6 +436,7 @@ TEST_F(ServerProcessTest, KilledUnderLoadEveryKeyIsPostedExactlyOnce) {
         ASSERT_NE(it, byKey.end()) << key << " was acknowledged but is not in the ledger";
         EXPECT_EQ(it->second.at("id").get<long long>(), ack.id) << key;
         EXPECT_EQ(it->second.at("lines")[0].at("debit"), ack.amount) << key;
+        EXPECT_EQ(it->second.at("recorded_at"), ack.recordedAt) << key;  // the time it was told survived the kills
         totalCents += std::stoll(ack.amount) * 100;
     }
 

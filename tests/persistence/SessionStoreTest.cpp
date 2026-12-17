@@ -1377,9 +1377,9 @@ TEST(SessionStoreTest, V2SnapshotIsAcceptedAndUnknownVersionStillRejected) {
     LoadedSession loaded = ledgercore::persistence::load(file.path());
     EXPECT_NE(loaded.chart->findByCode(AccountCode("1000")), nullptr);
 
-    // v4 (posting metadata) is the newest supported version; the next
+    // v5 (recorded times) is the newest supported version; the next
     // unknown version must still be rejected.
-    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v5\nCURRENCY USD\n");
+    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v6\nCURRENCY USD\n");
     EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceVersionException);
 }
 
@@ -2501,3 +2501,107 @@ TEST(SessionStoreTest, AHandEditedSnapshotCannotBreakTheMetadataRules) {
     EXPECT_THROW(ledgercore::persistence::load(file.path()), ledgercore::posting::UnknownPostingException);
 }
 
+
+// ---------------------------------------------------------------------
+// Recorded times (v5)
+// ---------------------------------------------------------------------
+
+namespace {
+
+std::chrono::system_clock::time_point recordedAt(std::int64_t micros) {
+    return std::chrono::system_clock::time_point{} +
+           std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::microseconds(micros));
+}
+
+constexpr std::int64_t kRecordedMicros = 1781000000123456;  // 2026-06-09, to the microsecond
+
+} // namespace
+
+TEST(SessionStoreTest, RecordedTimesAreWrittenUnderAV5HeaderAndRoundTripExactly) {
+    ChartOfAccounts chart;
+    Ledger ledger(Currency("USD"));
+    ComputedAccountRegistry registry;
+    const StandardAccounts accounts = setUpStandardChart(chart);
+    const Currency usd("USD");
+    const JournalEntry sale =
+        JournalEntry::create(day(1), "Sale",
+                             {JournalEntryLine::debit(accounts.cash, Money::fromMajorUnits(1, 0, usd)),
+                              JournalEntryLine::credit(accounts.revenue, Money::fromMajorUnits(1, 0, usd))});
+    ledgercore::ledger::PostingMetadata stamped;
+    stamped.idempotencyKey = ledgercore::ledger::IdempotencyKey("order-1");
+    stamped.recordedAt = recordedAt(kRecordedMicros);
+    post(sale, stamped, chart, ledger);
+    post(sale, chart, ledger);  // unknown time: no AT
+
+    const ScopedTempFile file(uniqueTempPath("v5_recorded"));
+    const ScopedTempFile again(uniqueTempPath("v5_recorded_again"));
+    ledgercore::persistence::save(chart, ledger, registry, file.path());
+    const std::string content = readRawFile(file.path());
+    EXPECT_EQ(content.rfind("LEDGERCORE-SNAPSHOT v5\n", 0), 0u);
+    EXPECT_NE(content.find("\"Sale\" KEY order-1 AT " + std::to_string(kRecordedMicros * 1000) + "\n"),
+              std::string::npos)
+        << content;
+
+    LoadedSession loaded = ledgercore::persistence::load(file.path());
+    ledgercore::persistence::save(*loaded.chart, *loaded.ledger, *loaded.computedAccounts, again.path());
+    EXPECT_EQ(readRawFile(again.path()), content);
+    ASSERT_EQ(loaded.ledger->postedEntries().size(), 2u);
+    EXPECT_EQ(loaded.ledger->postedEntries()[0].recordedAt(), recordedAt(kRecordedMicros));
+    EXPECT_FALSE(loaded.ledger->postedEntries()[1].recordedAt().has_value());
+    EXPECT_EQ(loaded.ledger->latestRecordedAt(), recordedAt(kRecordedMicros));
+}
+
+// Entries saved before times were recorded load as unknown -- never with an
+// invented time -- and the snapshot stays v4, byte-identical.
+TEST(SessionStoreTest, AnOlderSnapshotLoadsWithUnknownTimesAndSavesUnchanged) {
+    ChartOfAccounts chart;
+    Ledger ledger(Currency("USD"));
+    ComputedAccountRegistry registry;
+    setUpKeyedAndReversed(chart, ledger);
+    const ScopedTempFile file(uniqueTempPath("v4_unknown_times"));
+    const ScopedTempFile again(uniqueTempPath("v4_unknown_times_again"));
+    ledgercore::persistence::save(chart, ledger, registry, file.path());
+
+    LoadedSession loaded = ledgercore::persistence::load(file.path());
+    for (const ledgercore::ledger::PostedJournalEntry& posted : loaded.ledger->postedEntries()) {
+        EXPECT_FALSE(posted.recordedAt().has_value());
+    }
+    ledgercore::persistence::save(*loaded.chart, *loaded.ledger, *loaded.computedAccounts, again.path());
+    EXPECT_EQ(readRawFile(again.path()), readRawFile(file.path()));
+    EXPECT_EQ(readRawFile(again.path()).rfind("LEDGERCORE-SNAPSHOT v4\n", 0), 0u);
+}
+
+TEST(SessionStoreTest, AHandEditedRecordedTimeIsCheckedLikeEverythingElse) {
+    const ScopedTempFile file(uniqueTempPath("bad_recorded_time"));
+    const std::string at = std::to_string(kRecordedMicros * 1000);
+    const std::string accounts = "CURRENCY USD\n"
+                                 "ACCOUNT ROOT 1000 Asset \"Cash\"\n"
+                                 "ACCOUNT ROOT 4000 Revenue \"Sales\"\n";
+    const std::string lines = "  DEBIT 1000 100\n  CREDIT 4000 100\n";
+    const auto entry = [&](const std::string& metadata) {
+        return "ENTRY 1767225600000000000 \"Sale\"" + metadata + "\n" + lines;
+    };
+
+    // Valid at v5 only.
+    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v5\n" + accounts + entry(" KEY k AT " + at));
+    EXPECT_NO_THROW(ledgercore::persistence::load(file.path()));
+    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v5\n" + accounts + entry(" AT " + at));
+    EXPECT_NO_THROW(ledgercore::persistence::load(file.path()));
+    for (const std::string& older : std::vector<std::string>{"v1", "v2", "v3", "v4"}) {
+        writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT " + older + "\n" + accounts + entry(" AT " + at));
+        EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceFormatException) << older;
+    }
+
+    // Malformed: out of order, missing, not a number, out of range.
+    for (const std::string& bad : std::vector<std::string>{" AT " + at + " KEY k", " AT", " AT soon", " AT 12.5",
+                                                           " AT -9223372036854775808", " AT 9223372036854775807",
+                                                           " AT " + at + " AT " + at}) {
+        writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v5\n" + accounts + entry(bad));
+        EXPECT_THROW(ledgercore::persistence::load(file.path()), PersistenceFormatException) << bad;
+    }
+
+    // Going backwards in posting order is refused, as it is when posting.
+    const std::string earlier = std::to_string((kRecordedMicros - 1) * 1000);
+    writeRawFile(file.path(), "LEDGERCORE-SNAPSHOT v5\n" + accounts + entry(" AT " + at) + entry(" AT " + earlier));
+    EXPECT_THROW(ledgercore::persistence::load(file.path()), ledgercore::posting::InvalidRecordedTimeException);
+}

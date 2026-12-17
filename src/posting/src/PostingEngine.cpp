@@ -182,6 +182,13 @@ PreparedPosting prepare(const domain::JournalEntry& entry,
                         const domain::ChartOfAccounts& chart,
                         const ledger::Ledger& ledger) {
     // Phase 1: validate. ledger is only read here and in phase 2.
+    const std::optional<std::chrono::system_clock::time_point>& recordedAt = metadata.recordedAt;
+    const std::optional<std::chrono::system_clock::time_point>& latest = ledger.latestRecordedAt();
+    if (recordedAt.has_value() && latest.has_value() && *recordedAt < *latest) {
+        throw InvalidRecordedTimeException("A posting recorded at " + domain::formatUtc(*recordedAt)
+                                           + " cannot follow one recorded at " + domain::formatUtc(*latest));
+    }
+
     if (entry.currency() != ledger.currency()) {
         throw ledger::LedgerCurrencyMismatchException(
             "JournalEntry currency " + entry.currency().code() + " does not match Ledger currency "

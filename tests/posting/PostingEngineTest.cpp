@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <ratio>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +43,7 @@ using ledgercore::ledger::Ledger;
 using ledgercore::ledger::LedgerCurrencyMismatchException;
 using ledgercore::ledger::PostedJournalEntry;
 using ledgercore::ledger::PostingId;
+using ledgercore::ledger::PostingMetadata;
 using ledgercore::posting::AccountNotFoundException;
 using ledgercore::domain::DuplicateAccountCodeException;
 using ledgercore::domain::ForeignAccountException;
@@ -373,25 +375,105 @@ TEST(PostingEngineTest, PostingIdIncreasesMonotonically) {
     EXPECT_EQ(ids.front().value(), 1u);
 }
 
-TEST(PostingEngineTest, PostedAtIsRecordedAtPostingTime) {
+// The engine records exactly the time it is given and never reads a
+// clock: unstamped postings are recorded as unknown, never invented.
+TEST(PostingEngineTest, TheRecordedTimeIsExactlyWhatTheCallerGives) {
     Currency usd("USD");
     ChartOfAccounts chart;
     Account& cash = chart.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
     Account& revenue = chart.addRootAccount(AccountCode("4000"), "Revenue", AccountType::Revenue);
     Ledger ledger(usd);
+    const JournalEntry sale = JournalEntry::create(
+        testDate(), "Sale",
+        {JournalEntryLine::debit(cash.id(), Money::fromMajorUnits(1, 0, usd)),
+         JournalEntryLine::credit(revenue.id(), Money::fromMajorUnits(1, 0, usd))});
 
-    const auto before = std::chrono::system_clock::now();
-    std::vector<JournalEntryLine> lines{
-        JournalEntryLine::debit(cash.id(), Money::fromMajorUnits(1, 0, usd)),
-        JournalEntryLine::credit(revenue.id(), Money::fromMajorUnits(1, 0, usd)),
+    post(sale, chart, ledger);
+    EXPECT_FALSE(ledger.postedEntries()[0].recordedAt().has_value());
+    EXPECT_FALSE(ledger.latestRecordedAt().has_value());
+
+    const auto at = std::chrono::system_clock::time_point{} + std::chrono::hours(500000);
+    PostingMetadata stamped;
+    stamped.recordedAt = at;
+    post(sale, stamped, chart, ledger);
+    EXPECT_EQ(ledger.postedEntries()[1].recordedAt(), at);
+    EXPECT_EQ(ledger.latestRecordedAt(), at);
+
+    // An unknown time after a known one leaves the latest as it was.
+    post(sale, chart, ledger);
+    EXPECT_EQ(ledger.latestRecordedAt(), at);
+}
+
+// Recorded times never go backwards in posting order: prepare() refuses
+// an earlier one -- changing nothing -- and accepts an equal one.
+TEST(PostingEngineTest, ARecordedTimeEarlierThanTheLatestIsRefused) {
+    Currency usd("USD");
+    ChartOfAccounts chart;
+    Account& cash = chart.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+    Account& revenue = chart.addRootAccount(AccountCode("4000"), "Revenue", AccountType::Revenue);
+    Ledger ledger(usd);
+    const JournalEntry sale = JournalEntry::create(
+        testDate(), "Sale",
+        {JournalEntryLine::debit(cash.id(), Money::fromMajorUnits(1, 0, usd)),
+         JournalEntryLine::credit(revenue.id(), Money::fromMajorUnits(1, 0, usd))});
+    const auto at = std::chrono::system_clock::time_point{} + std::chrono::hours(500000);
+    const auto metadataAt = [](std::chrono::system_clock::time_point t) {
+        PostingMetadata metadata;
+        metadata.recordedAt = t;
+        return metadata;
     };
-    post(JournalEntry::create(testDate(), "Sale", lines), chart, ledger);
-    const auto after = std::chrono::system_clock::now();
 
-    ASSERT_EQ(ledger.postedEntries().size(), 1u);
-    const auto postedAt = ledger.postedEntries().front().postedAt();
-    EXPECT_GE(postedAt, before);
-    EXPECT_LE(postedAt, after);
+    post(sale, metadataAt(at), chart, ledger);
+    const std::uint64_t revision = ledger.revision();
+    EXPECT_THROW(post(sale, metadataAt(at - std::chrono::microseconds(1)), chart, ledger),
+                 ledgercore::posting::InvalidRecordedTimeException);
+    EXPECT_EQ(ledger.revision(), revision);
+    EXPECT_EQ(ledger.postedEntries().size(), 1u);
+    EXPECT_EQ(ledger.balance(cash.id()), Money::fromMajorUnits(1, 0, usd));
+
+    post(sale, metadataAt(at), chart, ledger);  // equal is not earlier
+    EXPECT_EQ(ledger.postedEntries().size(), 2u);
+}
+
+// What front ends stamp: the clock truncated to whole microseconds (which
+// every platform's clock represents exactly), strictly after the latest
+// recorded time even when the clock stands still or steps back.
+TEST(PostingEngineTest, NextRecordedAtIsTruncatedToMicrosecondsAndStrictlyIncreasing) {
+    using std::chrono::microseconds;
+    using std::chrono::nanoseconds;
+    using TimePoint = std::chrono::system_clock::time_point;
+    Currency usd("USD");
+    ChartOfAccounts chart;
+    Account& cash = chart.addRootAccount(AccountCode("1000"), "Cash", AccountType::Asset);
+    Account& revenue = chart.addRootAccount(AccountCode("4000"), "Revenue", AccountType::Revenue);
+    Ledger ledger(usd);
+    const JournalEntry sale = JournalEntry::create(
+        testDate(), "Sale",
+        {JournalEntryLine::debit(cash.id(), Money::fromMajorUnits(1, 0, usd)),
+         JournalEntryLine::credit(revenue.id(), Money::fromMajorUnits(1, 0, usd))});
+    const TimePoint base = TimePoint{} + std::chrono::duration_cast<TimePoint::duration>(std::chrono::hours(500000));
+    const TimePoint fine = base + std::chrono::duration_cast<TimePoint::duration>(microseconds(5));
+
+    EXPECT_EQ(ledger.nextRecordedAt(fine), fine);  // already whole microseconds
+    if constexpr (std::ratio_less_v<TimePoint::period, std::micro>) {
+        const TimePoint finer = fine + std::chrono::duration_cast<TimePoint::duration>(nanoseconds(999));
+        EXPECT_EQ(ledger.nextRecordedAt(finer), fine);
+    }
+
+    // The clock reads the same time for every posting, then steps back an
+    // hour: each recorded time is still 1 us after the one before.
+    std::vector<TimePoint> clock{fine, fine, fine, fine - std::chrono::hours(1)};
+    TimePoint previous{};
+    for (std::size_t i = 0; i < clock.size(); ++i) {
+        PostingMetadata metadata;
+        metadata.recordedAt = ledger.nextRecordedAt(clock[i]);
+        post(sale, metadata, chart, ledger);
+        if (i > 0) {
+            EXPECT_EQ(*metadata.recordedAt - previous, std::chrono::duration_cast<TimePoint::duration>(microseconds(1)));
+        }
+        previous = *metadata.recordedAt;
+    }
+    EXPECT_EQ(ledger.latestRecordedAt(), fine + std::chrono::duration_cast<TimePoint::duration>(microseconds(3)));
 }
 
 TEST(PostingEngineTest, PostedJournalEntryRetainsTheEntryThatWasPosted) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <fstream>
 #include <optional>
 #include <mutex>
@@ -125,7 +126,8 @@ DataDirectory::DataDirectory(fs::path directory, std::unique_ptr<detail::LockedF
 
 DataDirectory::~DataDirectory() = default;
 
-std::unique_ptr<DataDirectory> DataDirectory::open(const fs::path& directory, const domain::Currency& currencyIfNew) {
+std::unique_ptr<DataDirectory> DataDirectory::open(const fs::path& directory, const domain::Currency& currencyIfNew,
+                                                   Clock clock) {
     std::error_code error;
     const bool existed = fs::exists(directory, error);
     if (error) {
@@ -157,6 +159,7 @@ std::unique_ptr<DataDirectory> DataDirectory::open(const fs::path& directory, co
     auto lock = std::make_unique<detail::LockedFile>(lockPath);  // throws if another process holds it
 
     std::unique_ptr<DataDirectory> opened(new DataDirectory(directory, std::move(lock)));
+    opened->clock_ = clock ? std::move(clock) : Clock([] { return std::chrono::system_clock::now(); });
 
     // Listed again under the lock: until now another process could have
     // been changing the directory.
@@ -306,11 +309,16 @@ ledger::PostingId DataDirectory::post(const domain::JournalEntry& entry) {
 posting::PostingOutcome DataDirectory::submit(const domain::JournalEntry& entry,
                                               const ledger::PostingMetadata& metadata) {
     ensureUsable();
+    if (metadata.recordedAt.has_value()) {
+        throw std::invalid_argument("DataDirectory::submit: recordedAt is the directory's to set, not the caller's");
+    }
     if (const std::optional<ledger::PostingId> earlier = posting::findReplay(entry, metadata, *state_.ledger)) {
         return posting::PostingOutcome{*earlier, /*replayed=*/true};
     }
-    posting::PreparedPosting prepared = posting::prepare(entry, metadata, *state_.chart, *state_.ledger);
-    const std::string record = detail::encodeJournalEntry(entry, metadata, *state_.chart);
+    ledger::PostingMetadata recorded = metadata;
+    recorded.recordedAt = state_.ledger->nextRecordedAt(clock_());
+    posting::PreparedPosting prepared = posting::prepare(entry, recorded, *state_.chart, *state_.ledger);
+    const std::string record = detail::encodeJournalEntry(entry, recorded, *state_.chart);
     const ledger::PostingId id = logThenApply(
         record, [&] { return posting::commit(std::move(prepared), *state_.chart, *state_.ledger); });
     return posting::PostingOutcome{id, /*replayed=*/false};

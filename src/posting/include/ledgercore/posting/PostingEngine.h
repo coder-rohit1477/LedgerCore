@@ -172,6 +172,11 @@ PreparedPosting prepare(const domain::JournalEntry& entry,
 //                   The description is free. So the reverses link can
 //                   never hide an arbitrary entry: a posting and its
 //                   reversal always net to zero on every account.
+//   recordedAt      must not be earlier than ledger.latestRecordedAt()
+//                   (InvalidRecordedTimeException), so recorded times
+//                   never go backwards -- not even in a hand-edited
+//                   snapshot or log. prepare() never reads a clock: it
+//                   records what it is given (see PostingMetadata).
 //
 // These rules hold wherever an entry is posted -- live, or replayed from
 // a snapshot or a write-ahead log.
