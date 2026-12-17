@@ -3,12 +3,14 @@
 # tree and once from this build tree. Each test drives nested CMake runs via
 # PackageConsumerTest.cmake; neither links GoogleTest.
 
-# A sanitizer build of LedgerCore needs the consumer linked with the
-# sanitizer runtimes too; the package itself never carries those flags.
+# A sanitizer or coverage build of LedgerCore needs the consumer linked with
+# that runtime too; the package itself never carries those flags.
 if (LEDGERCORE_SANITIZE)
     set(consumer_flags "-fsanitize=address,undefined")
 elseif (LEDGERCORE_SANITIZE_THREAD)
     set(consumer_flags "-fsanitize=thread")
+elseif (LEDGERCORE_COVERAGE)
+    set(consumer_flags "--coverage")
 else()
     set(consumer_flags "")
 endif()

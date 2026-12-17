@@ -15,6 +15,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(GNUInstallDirs)
 include(cmake/CompilerWarnings.cmake)
 include(cmake/Sanitizers.cmake)
+include(cmake/Coverage.cmake)
 include(cmake/Fuzzing.cmake)
 
 # Tests (and the GoogleTest download they need) are built by default only
