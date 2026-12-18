@@ -88,6 +88,63 @@ Journal (USD): 1 entry
 
 In the REPL, a failing command prints `error: ...` and the session continues. In `--script` mode the first failing command stops the run with exit code `1` (command syntax, a malformed date or amount, a date outside the supported range, or a snapshot file problem) or `2` (a rule enforced by the engine, e.g. an unbalanced entry, an unknown account, or posting to a group account); `3` means an unexpected internal error. A script that completes exits `0`.
 
+## Command reference
+
+Dates are `YYYY-MM-DD`. Amounts are decimals (`12.50`). Ranges include
+`--from` and exclude `--to`. `--as-of D` covers everything dated
+strictly before `D`.
+
+**Accounts**
+
+| Command | What it does |
+|---|---|
+| `account create-root --code C --name N --type T` | A top-level account. `T` is `asset`, `liability`, `equity`, `revenue`, or `expense` |
+| `account create-child --parent P --code C --name N` | An account under `P`. It takes its parent's type, and `P` becomes a group account |
+| `account list [--tree]` | Every account, in code order, or as a tree |
+| `account show C` | One account: its type, whether it is a group or a leaf, and its parent |
+
+**Postings**
+
+| Command | What it does |
+|---|---|
+| `post --date D --description T --debit C:A --credit C:A [--key K]` | Posts a balanced entry. Repeat `--debit` / `--credit` for more lines. With `--key`, a retry of the same request is answered without posting twice |
+| `reverse N --date D [--description T] [--key K]` | Posts the exact mirror of entry `N`. An entry can be reversed once |
+
+**Reports**
+
+| Command | What it does |
+|---|---|
+| `trial-balance [--as-of D \| --from D --to D]` | Debits and credits per account: cumulative, as of a date, or for a range |
+| `balance-sheet [--as-of D]` | Assets, liabilities, equity, and unclosed net income |
+| `income-statement [--from D --to D]` | Revenue, expenses, and net income |
+| `journal [--from D --to D] [--account C] [--standard \| --closing]` | Posted entries, with their keys and reversal links |
+
+**Formulas and computed accounts**
+
+| Command | What it does |
+|---|---|
+| `formula eval "EXPR"` | Evaluates a formula once. `#4000` is account 4000's balance, and `@Name` is a computed account's value |
+| `computed define --name N --formula "EXPR"` | A named formula. It can refer to computed accounts defined later; a cycle is reported, with its path, when evaluated |
+| `computed list` | Every computed account and its formula |
+| `computed eval N` | Evaluates a computed account |
+
+**Closing and periods**
+
+| Command | What it does |
+|---|---|
+| `close --retained-earnings C --as-of D` | Closes revenue and expense dated before `D` into equity account `C` |
+| `period create --start D --end D` | Defines an accounting period |
+| `period close --start D --end D` | Locks the period: postings dated inside it are rejected |
+| `period list` | Every period and whether it is open or closed |
+
+**Session**
+
+| Command | What it does |
+|---|---|
+| `save PATH`, `load PATH` | Writes or reads a snapshot file. `load` is refused with `--data-dir`, since the directory is the ledger |
+| `checkpoint` | With `--data-dir`: writes a snapshot and starts an empty log |
+| `exit`, `quit` | Ends the session (so does end of input) |
+
 ## Demo walkthrough
 
 [`examples/demo.txt`](../examples/demo.txt) is a 27-command script that exercises the whole system: a chart with a group account, a fiscal year, three postings, a trial balance and income statement, two computed accounts (one referencing the other), a journal query, a year-end close into retained earnings, a period lock, a post-closing balance sheet, and a save → load → save round trip. A CTest case runs it on every build, so it stays in sync with the CLI.
