@@ -15,6 +15,24 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `service`, `textinput`, and `server` libraries are internal and may
 change.
 
+## [Unreleased]
+
+### Added
+
+- A `Dockerfile`: `docker build -t ledgercore .` and
+  `docker run -p 8080:8080 -v ledgercore-data:/data ledgercore`.
+  - It runs the server on port 8080, as a non-root user, with the data
+    directory on a volume.
+  - `docker stop` shuts the server down gracefully.
+
+### Changed
+
+- The README is now a short introduction with a quick start (Docker or
+  from source) and an API walkthrough.
+- The detailed reference moved, unchanged, to `docs/`: `architecture.md`,
+  `features.md`, `accounting.md`, `cli.md`, `http-api.md`, and
+  `building.md`.
+
 ## [1.2.0] - 2026-12-18
 
 **Durability, exactly-once postings, and an HTTP service.** This release
@@ -128,6 +146,7 @@ The first release: a C++17 double-entry accounting engine and the
 - **Tests and CI:** 734 tests. CI runs GCC `Release`, GCC with ASan,
   UBSan and LeakSanitizer, and clang-tidy.
 
+[Unreleased]: https://github.com/coder-rohit1477/LedgerCore/compare/v1.2.0...HEAD
 [1.2.0]: https://github.com/coder-rohit1477/LedgerCore/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/coder-rohit1477/LedgerCore/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/coder-rohit1477/LedgerCore/compare/v1.0.0...v1.0.1

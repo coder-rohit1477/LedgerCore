@@ -4,7 +4,7 @@ This document explains how LedgerCore is built and why. For every major
 decision it gives the alternatives that were rejected, the reasons, and
 the cost of the choice. It is about decisions. The module map, the
 accounting model, and the API reference are in the
-[README](../README.md#4-architecture). Measurements are in
+[README](architecture.md). Measurements are in
 [benchmarks.md](benchmarks.md).
 
 Contents:
@@ -133,7 +133,7 @@ a stored balance can disagree with the history it claims to summarize,
 and a hand-edited file could make the books not balance.
 
 **Cost:** replay time. A 1M-entry snapshot (65 MB) loads in about
-0.6 s, a measurement in the [README](../README.md#2-engineering-highlights).
+0.6 s, a measurement in the [README](features.md#engineering-highlights).
 Checkpoints keep the log short, so the time to open stays bounded by the
 snapshot.
 
@@ -468,7 +468,7 @@ Each layer of checking catches what the others cannot:
 - **Coverage.**
   - Measured in CI, with a floor: 95% of lines, 99% of functions, 87%
     of branches in `src/`.
-  - The gaps are listed in the README: mostly system calls failing in
+  - The gaps are listed in [building.md](building.md#tests): mostly system calls failing in
     ways a test cannot cause.
 - **Fuzzing.** libFuzzer on every input format.
 - **Portability.**
