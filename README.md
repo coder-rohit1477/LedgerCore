@@ -131,7 +131,7 @@ the CLI commands in [docs/cli.md](docs/cli.md).
 
 ## Status
 
-The current release is [1.2.0](https://github.com/coder-rohit1477/LedgerCore/releases/latest).
+The current release is [1.2.1](https://github.com/coder-rohit1477/LedgerCore/releases/latest).
 Within 1.x, these stay compatible:
 
 - the installed library API;

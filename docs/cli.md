@@ -11,7 +11,7 @@ build/src/cli/ledgercore                    # interactive REPL, in memory
 build/src/cli/ledgercore --script session.txt
 build/src/cli/ledgercore --data-dir books   # REPL; every change saved to books/ as it is made
 build/src/cli/ledgercore --data-dir books --script session.txt
-build/src/cli/ledgercore --version          # prints the version, e.g. 1.2.0, and exits 0
+build/src/cli/ledgercore --version          # prints the version, e.g. 1.2.1, and exits 0
 ```
 
 `--version` prints only the version number — the CMake `project()` version, the same one the installed package reports — and exits without starting a session. Any other argument combination prints `usage: ledgercore [--data-dir <dir>] [--script <path>] | --version` and exits with code `1`.
