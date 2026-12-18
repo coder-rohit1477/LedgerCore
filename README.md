@@ -42,7 +42,7 @@ The domain/ledger/posting/trialbalance/formula/computed/reporting core has no de
 
 This is a systems-design and testing-focused portfolio project. It is **not** production banking or accounting software, and makes no claim to regulatory compliance, multi-currency conversion, tax handling, or any other capability real accounting software would require.
 
-**Status:** latest release: version 1.1.0 (git tag `v1.1.0`). 1.1.0 adds the installable, exported CMake package — `find_package(LedgerCore CONFIG REQUIRED)` and `LedgerCore::ledgercore` ([Using LedgerCore as a Library](#using-ledgercore-as-a-library)) — with no change to engine behaviour, public APIs, or the snapshot format. `main` has unreleased changes since that tag: the HTTP/JSON server (`ledgercore-server`), snapshot formats `v4` and `v5` (not yet declared stable), and the deprecation of `PostedJournalEntry::postedAt()`. Released under the [MIT License](LICENSE). The public engine APIs, the CLI command set, and the snapshot formats `v1`–`v3` are considered stable as of 1.0. To see the whole system in a few minutes, build it and run the [demo walkthrough](#11-demo-walkthrough).
+**Status:** latest release: version 1.2.0 (git tag `v1.2.0`): crash-safe data directories, exactly-once postings, the HTTP/JSON server (`ledgercore-server`), and group commit, with no breaking change from 1.1.0 (see the [changelog](CHANGELOG.md)). Released under the [MIT License](LICENSE). Stable within 1.x: the installed engine API, the CLI command set, the snapshot formats `v1`–`v5`, and the HTTP API under `/v1`. To see the whole system in a few minutes, build it and run the [demo walkthrough](#11-demo-walkthrough).
 
 ## 2. Engineering Highlights
 
@@ -562,7 +562,7 @@ target_link_libraries(my_app PRIVATE LedgerCore::ledgercore)
 #include "ledgercore/trialbalance/TrialBalance.h"
 ```
 
-The package version comes from `project()`, with same-major-version compatibility: version 1.1.0 satisfies a request for `1.0` or `1.1`, but not `1.2` or `2.0`. The installed tree contains no absolute paths, so it can be copied or moved; [`tests/package/`](tests/package) verifies this by installing, moving the tree, then building and running an external consumer against it. A LedgerCore build directory can also be used without installing, via `-DLedgerCore_DIR=<build-dir>`.
+The package version comes from `project()`, with same-major-version compatibility: version 1.2.0 satisfies a request for `1.0`, `1.1`, or `1.2`, but not `1.3` or `2.0`. The installed tree contains no absolute paths, so it can be copied or moved; [`tests/package/`](tests/package) verifies this by installing, moving the tree, then building and running an external consumer against it. A LedgerCore build directory can also be used without installing, via `-DLedgerCore_DIR=<build-dir>`.
 
 **In-tree.** `add_subdirectory()` or `FetchContent` provides the same `LedgerCore::ledgercore` target (and the individual `ledgercore_<module>` targets) without installing anything; tests, the GoogleTest download, and install rules are off by default in this mode:
 
@@ -685,7 +685,7 @@ build/src/cli/ledgercore                    # interactive REPL, in memory
 build/src/cli/ledgercore --script session.txt
 build/src/cli/ledgercore --data-dir books   # REPL; every change saved to books/ as it is made
 build/src/cli/ledgercore --data-dir books --script session.txt
-build/src/cli/ledgercore --version          # prints the version, e.g. 1.1.0, and exits 0
+build/src/cli/ledgercore --version          # prints the version, e.g. 1.2.0, and exits 0
 ```
 
 `--version` prints only the version number — the CMake `project()` version, the same one the installed package reports — and exits without starting a session. Any other argument combination prints `usage: ledgercore [--data-dir <dir>] [--script <path>] | --version` and exits with code `1`.
@@ -845,6 +845,7 @@ LedgerCore/
 │   ├── support/
 │   └── smoke_test.cpp
 ├── .clang-tidy
+├── CHANGELOG.md          (what changed in each release)
 ├── CMakeLists.txt
 ├── LICENSE
 └── README.md
@@ -879,7 +880,7 @@ Each library `src/<module>/` directory contains its own `CMakeLists.txt`, `inclu
 
 ## 15. Current Status
 
-Latest release: version **1.1.0**, tagged `v1.1.0` (adds the installable CMake package; engine behaviour is identical to `v1.0.0`/`v1.0.1`). `main` has unreleased changes since that tag: the HTTP/JSON server (`ledgercore-server`), snapshot formats `v4` and `v5` (not yet declared stable), and the deprecation of `PostedJournalEntry::postedAt()`. Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), the `ledgercore` CLI, and the `ledgercore-server` HTTP/JSON service.
+Latest release: version **1.2.0**, tagged `v1.2.0`; what changed in each release is in the [changelog](CHANGELOG.md). Implemented: Chart of Accounts, Account hierarchy with AccountType inheritance, Money, Currency safety, exact integer-based monetary arithmetic, Journal Entries, Ledger, Posting Engine, cumulative/as-of/period-aware Trial Balance, the Formula Engine, Computed Accounts, Balance Sheet, Income Statement, closing entries into retained earnings, accounting periods with period locking, journal history queries, idempotent posting requests and reversal entries, snapshot persistence, crash-safe data directories (write-ahead log plus checkpoints), the `ledgercore` CLI, and the `ledgercore-server` HTTP/JSON service.
 
 - 956 tests (with the server), all passing: GCC (CI) and AppleClang, in the normal, the AddressSanitizer/UndefinedBehaviorSanitizer, and the ThreadSanitizer builds, and MSVC (CI), in `Release` and `Debug`
 - Clean build, zero project compiler warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` and related flags, applied to every project target)
