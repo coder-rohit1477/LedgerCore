@@ -432,7 +432,7 @@ header-only. The engine and CLI build with no third-party code.
 | Torn final log record | Removed on open, and the removal is synced before the next append | `WalFormatTest.EveryTruncationRecoversExactlyTheCompleteRecords`, `…ZeroFillAfterAnyTruncationNeverLosesOrInventsARecord` |
 | Bit flip in acknowledged data | `WalCorruptionException`; nothing repaired | `WalFormatTest.EveryBitFlipBeforeTheLastRecordIsCorruption`, `…ADamagedLengthMidLogIsCorruptionNotATornTail` |
 | Disk full / write error (`EFBIG`) | Every undurable change fails (outcome unknown); the directory stops; a restart recovers every acknowledged change | `DataDirectoryConcurrencyTest.ALogFailureDuringConcurrentWritesLosesNothingAcknowledged`, `ServerProcessTest.ALogFailureStopsItAndARestartRecoversTheAcknowledgedPostings` |
-| `fsync` error | Same as a write error, and never retried | Reviewed, not tested: the OS cannot be made to fail a sync without fault injection (see [limits](#10-limits-and-what-would-change-at-scale)) |
+| `fsync` error | Same as a write error, and never retried: every writer waiting on the sync fails, and no one leads another | Injected below the log (`SyncFailureForTesting`): `WriteAheadLogTest.AFailedSyncIsNeverRetriedAndBreaksTheLogUntilItIsReopened`, `DataDirectoryConcurrencyTest.ASyncFailureFailsEveryWaitingWriterAndIsNeverRetried`; both catch a retrying log |
 | Checkpoint interrupted at any step | Completed on open | `DataDirectoryTest.ACheckpointInterrupted…` (two tests) |
 | Checkpoint fails | Before its snapshot exists: carries on. After it exists: stops. | `DataDirectoryTest.ACheckpointWhoseSnapshotCannotBeWrittenLeavesTheDirectoryUsable`, `…ACheckpointThatFailsAfterItsSnapshotStopsTheDirectory` |
 | Client retries after a lost reply | Answered with the original posting, once it is durable | `DataDirectoryConcurrencyTest.ConcurrentRetriesOfOneKeyPostItExactlyOnce`, `ServerTest.ConcurrentClientsPostEachKeyExactlyOnce` |
@@ -456,10 +456,15 @@ Each layer of checking catches what the others cannot:
   - ASan, UBSan and LeakSanitizer run the whole suite.
   - ThreadSanitizer runs it too, including clients racing over real
     sockets.
+- **Fault injection.** A sync failure is the one I/O failure a test cannot
+  make the OS produce, and it is the one whose handling matters most.
+  `LockedFile::sync()` has a test-only seam (one atomic load per sync) that
+  fails the next sync and counts every call, so a test can prove the sync
+  was never retried.
 - **Mutation testing.** Deliberate bugs check that the tests can fail:
   answering a retry early, building requests from the durable copy, a
   leader that writes nothing, a checkpoint that does not stop after its
-  snapshot. Each one is caught.
+  snapshot, a log that retries a failed sync. Each one is caught.
 - **Coverage.**
   - Measured in CI, with a floor: 95% of lines, 99% of functions, 87%
     of branches in `src/`.
@@ -478,7 +483,7 @@ Each layer of checking catches what the others cannot:
 | The ledger is held in memory, twice | Group commit's price for reusing the engine unchanged | Page the history to disk and keep only balances and recent state in memory. Or check against one copy plus a bounded overlay, if the engine grew a way to validate against a view. |
 | A checkpoint rewrites the whole snapshot | Simple, and safe at every step | Incremental (delta) snapshots, or a log-structured store with compaction. |
 | Opening replays the log since the last snapshot | Checkpoints bound it | Checkpoint on a log-size threshold in the background, off the turn. |
-| No fault injection for system calls | Write failures are tested for real (`EFBIG`, `/dev/full`); `fsync` failures are reviewed | A thin system-call seam, or an `LD_PRELOAD` shim in tests, to fail `fsync`, `pread`, and `ftruncate` on demand. |
+| Fault injection covers only the log's sync | Write failures are tested for real (`EFBIG`, `/dev/full`), and a sync failure is injected below the log, the one failure the OS cannot be made to produce | Extend the seam to `pread`, `ftruncate`, the snapshot's sync, and the directory sync, or put every system call behind a file-system interface (as RocksDB's `FileSystem`) so a test can fail any of them. |
 | One client gets one sync per posting | Batching needs concurrency | Client-side batching (several postings per request), which is atomic and cheaper than any server-side delay. |
 | No authentication | Loopback by default, documented | Authentication at the proxy, or mTLS; per-tenant keys would also scope idempotency keys. |
 | A single ledger per process | The domain model is one set of books | Partition by ledger (tenant): each with its own directory, log, and group commit; no cross-ledger transactions. |

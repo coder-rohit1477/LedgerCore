@@ -41,6 +41,7 @@ using ledgercore::persistence::detail::kMaxWalPayloadSize;
 using ledgercore::persistence::detail::kWalFileHeaderSize;
 using ledgercore::persistence::detail::openWal;
 using ledgercore::persistence::detail::RecoveredWal;
+using ledgercore::persistence::detail::SyncFailureForTesting;
 using ledgercore::persistence::detail::WalRecord;
 
 std::string readRawFile(const std::filesystem::path& path) {
@@ -193,6 +194,34 @@ TEST_F(WriteAheadLogTest, AnOversizedPayloadIsRejectedAndTheLogStaysUsable) {
     EXPECT_THROW(opened.log->append(std::string(kMaxWalPayloadSize + 1, 'x')), PersistenceException);
     EXPECT_FALSE(opened.log->isBroken());
     EXPECT_EQ(opened.log->append("fine"), 1u);
+}
+
+// A failed sync is never retried (see WriteAheadLog): the log breaks, every
+// later append and sync is refused without touching the file, and only
+// reopening -- which reads what is really on disk -- makes it usable. The
+// record whose sync failed has an unknown outcome: here its bytes are
+// still in the OS cache, so reopening recovers it.
+TEST_F(WriteAheadLogTest, AFailedSyncIsNeverRetriedAndBreaksTheLogUntilItIsReopened) {
+    createWal(path_, 1);
+    {
+        RecoveredWal opened = openWal(path_);
+        opened.log->append("first");
+        const std::uint64_t syncsBefore = SyncFailureForTesting::syncCalls();
+        {
+            const SyncFailureForTesting failure(1, ledgercore::testsupport::kIoErrorCode);
+            EXPECT_THROW(opened.log->append("second"), PersistenceException);
+        }
+        EXPECT_TRUE(opened.log->isBroken());
+        EXPECT_THROW(opened.log->append("third"), PersistenceException);
+        EXPECT_THROW(opened.log->sync(), PersistenceException);
+        EXPECT_EQ(SyncFailureForTesting::syncCalls(), syncsBefore + 1);  // the failed one, never again
+    }
+
+    RecoveredWal reopened = openWal(path_);
+    ASSERT_EQ(reopened.records.size(), 2u);
+    EXPECT_EQ(reopened.records[0].payload, "first");
+    EXPECT_EQ(reopened.records[1].payload, "second");
+    EXPECT_EQ(reopened.log->append("third"), 3u);
 }
 
 #ifndef _WIN32

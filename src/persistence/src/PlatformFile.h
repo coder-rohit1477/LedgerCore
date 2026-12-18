@@ -70,4 +70,29 @@ private:
 #endif
 };
 
+// Fault injection for tests: a sync failure is the one I/O failure a test
+// cannot make the operating system produce, yet the write-ahead log's
+// handling of it is what keeps acknowledged changes safe (it must never
+// retry). While a SyncFailureForTesting is alive, the next `count`
+// LockedFile::sync() calls in this process fail with errorCode (an errno
+// value, or a GetLastError() value on Windows) instead of syncing --
+// whatever was written stays in the OS cache, as after a real failure, so
+// whether it reaches the disk is unknown. Every LockedFile::sync() call is
+// counted, failed or not, so a test can tell whether a sync was retried.
+// The cost outside tests is one atomic load per sync. Not thread-safe to
+// construct or destroy while syncs are running; one at a time.
+class SyncFailureForTesting {
+public:
+    SyncFailureForTesting(int count, int errorCode) noexcept;
+    ~SyncFailureForTesting();
+
+    SyncFailureForTesting(const SyncFailureForTesting&) = delete;
+    SyncFailureForTesting& operator=(const SyncFailureForTesting&) = delete;
+    SyncFailureForTesting(SyncFailureForTesting&&) = delete;
+    SyncFailureForTesting& operator=(SyncFailureForTesting&&) = delete;
+
+    // LockedFile::sync() calls made in this process so far.
+    static std::uint64_t syncCalls() noexcept;
+};
+
 } // namespace ledgercore::persistence::detail

@@ -1,8 +1,10 @@
 #pragma once
 
 // Test-only platform helpers: the one place the test suite distinguishes
-// Windows from POSIX for process ids and temporary directories.
+// Windows from POSIX for process ids, temporary directories, and I/O error
+// codes.
 
+#include <cerrno>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -14,6 +16,14 @@
 #endif
 
 namespace ledgercore::testsupport {
+
+// The platform's "I/O error" code (an errno value, or a GetLastError()
+// value on Windows): what a failed sync reports.
+#ifdef _WIN32
+inline constexpr int kIoErrorCode = 1117;  // ERROR_IO_DEVICE
+#else
+inline constexpr int kIoErrorCode = EIO;
+#endif
 
 // The current process id, for naming temporary files so concurrently
 // running test processes never collide.
