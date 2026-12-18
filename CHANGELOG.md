@@ -32,6 +32,13 @@ change.
 - The detailed reference moved, unchanged, to `docs/`: `architecture.md`,
   `features.md`, `accounting.md`, `cli.md`, `http-api.md`, and
   `building.md`.
+- `docs/cli.md` gained a reference of every command and flag.
+
+### Fixed
+
+- `formula eval` now resolves computed accounts (`@Name`), with the same
+  cycle, unknown-name and depth checks as `computed eval`. It used to fail
+  with "no ComputedAccountResolver was supplied".
 
 ## [1.2.0] - 2026-12-18
 

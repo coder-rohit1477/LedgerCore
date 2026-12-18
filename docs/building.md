@@ -113,7 +113,7 @@ Journal entry dates are supported from 1900-01-01 up to (not including) 2200-01-
 
 ## Tests
 
-**956 tests** with the server enabled (930 without it), all passing, plus 4 benchmark smoke runs when the benchmarks are built (960 in CI's GCC `Release` job; 946 on Windows): 954 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; thirteen POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory (alone, in the middle of concurrent writes, and while writing a checkpoint's snapshot), of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
+**959 tests** with the server enabled (933 without it), all passing, plus 4 benchmark smoke runs when the benchmarks are built (963 in CI's GCC `Release` job; 949 on Windows): 957 GoogleTest cases (one, a `/dev/full` write-failure test, is skipped where that device does not exist, e.g. macOS; thirteen POSIX-only tests — a real `EFBIG` write failure, of the log, of a data directory (alone, in the middle of concurrent writes, and while writing a checkpoint's snapshot), of the service, and of the API, a `SIGKILL`-ed log writer, two `SIGKILL`-ed CLI tests, and the four tests of the server process — are not built on Windows), organized as one executable per module (two for the CLI) plus a single smoke test, and 2 CMake package tests.
 
 | Module | Tests |
 |---|---|
