@@ -61,6 +61,7 @@
 #include "TestPlatform.h"
 
 #include "SnapshotStream.h"
+#include "PlatformFile.h"
 #include "WalFormat.h"
 #include "WriteAheadLog.h"
 
@@ -892,6 +893,69 @@ TEST_F(DataDirectoryConcurrencyTest, RequestsAreBuiltAgainstChangesNotYetDurable
         state = snapshotOf(*data);
     }
     EXPECT_EQ(snapshotOf(*open()), state);
+}
+
+// A sync fails while many writers wait on it: every one of them fails (its
+// outcome unknown), no waiting writer leads a retry of the sync -- after a
+// failed fsync the kernel may have dropped the data, so a retry could
+// "succeed" without it -- and reopening recovers every change acknowledged
+// before, and nothing that was never sent.
+TEST_F(DataDirectoryConcurrencyTest, ASyncFailureFailsEveryWaitingWriterAndIsNeverRetried) {
+    using ledgercore::persistence::detail::SyncFailureForTesting;
+    constexpr int kThreads = 8;
+    constexpr int kEach = 5;
+    std::set<std::string> acknowledged;
+    std::set<std::string> sent;
+    std::mutex keysMutex;
+    std::atomic<int> failures{0};
+    {
+        const auto data = open();
+        for (int i = 0; i < 3; ++i) {
+            const std::string key = "before-" + std::to_string(i);
+            sent.insert(key);
+            data->submit(sale(*data, 100), keyed(key));
+            acknowledged.insert(key);
+        }
+
+        const std::uint64_t syncsBefore = SyncFailureForTesting::syncCalls();
+        {
+            const SyncFailureForTesting failure(1, ledgercore::testsupport::kIoErrorCode);
+            runTogether(kThreads, [&](int t) {
+                for (int i = 0; i < kEach; ++i) {
+                    const std::string key = "t" + std::to_string(t) + "-" + std::to_string(i);
+                    {
+                        const std::lock_guard<std::mutex> guard(keysMutex);
+                        sent.insert(key);
+                    }
+                    try {
+                        data->submit(sale(*data, 100), keyed(key));
+                        const std::lock_guard<std::mutex> guard(keysMutex);
+                        acknowledged.insert(key);
+                    } catch (const PersistenceException&) {
+                        failures.fetch_add(1);
+                    }
+                }
+            });
+        }
+        EXPECT_EQ(SyncFailureForTesting::syncCalls(), syncsBefore + 1);  // the failed sync, never retried
+        EXPECT_EQ(failures.load(), kThreads * kEach);                       // nothing after it succeeded
+        EXPECT_TRUE(data->isBroken());
+        EXPECT_EQ(data->lastChange(), 5u);  // two accounts, then the three acknowledged postings
+    }
+
+    const auto reopened = open();
+    std::set<std::string> recovered;
+    for (const auto& posted : reopened->ledger().postedEntries()) {
+        recovered.insert(posted.idempotencyKey()->value());
+    }
+    for (const std::string& key : acknowledged) {
+        EXPECT_EQ(recovered.count(key), 1u) << "acknowledged but lost: " << key;
+    }
+    for (const std::string& key : recovered) {
+        EXPECT_EQ(sent.count(key), 1u) << "recovered but never sent: " << key;
+    }
+    EXPECT_FALSE(reopened->isBroken());
+    EXPECT_NO_THROW(reopened->submit(sale(*reopened, 100), keyed("after-reopening")));
 }
 
 #ifndef _WIN32

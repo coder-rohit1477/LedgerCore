@@ -1,5 +1,6 @@
 #include "PlatformFile.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <system_error>
@@ -28,6 +29,39 @@ namespace ledgercore::persistence::detail {
 
 std::string describeSystemError(int errorCode) {
     return std::error_code(errorCode, std::system_category()).message();
+}
+
+namespace {
+
+std::atomic<std::uint64_t> syncCallCount{0};
+std::atomic<int> syncFailuresToInject{0};
+std::atomic<int> injectedSyncError{0};
+
+// Counts the call; returns the error to fail it with, or 0 to sync.
+int takeInjectedSyncFailure() noexcept {
+    syncCallCount.fetch_add(1, std::memory_order_relaxed);
+    int remaining = syncFailuresToInject.load(std::memory_order_acquire);
+    while (remaining > 0) {
+        if (syncFailuresToInject.compare_exchange_weak(remaining, remaining - 1, std::memory_order_acq_rel)) {
+            return injectedSyncError.load(std::memory_order_relaxed);
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+SyncFailureForTesting::SyncFailureForTesting(int count, int errorCode) noexcept {
+    injectedSyncError.store(errorCode, std::memory_order_relaxed);
+    syncFailuresToInject.store(count, std::memory_order_release);
+}
+
+SyncFailureForTesting::~SyncFailureForTesting() {
+    syncFailuresToInject.store(0, std::memory_order_release);
+}
+
+std::uint64_t SyncFailureForTesting::syncCalls() noexcept {
+    return syncCallCount.load(std::memory_order_relaxed);
 }
 
 #ifndef _WIN32
@@ -153,6 +187,9 @@ void LockedFile::writeAt(std::uint64_t offset, std::string_view data) {
 }
 
 void LockedFile::sync() {
+    if (const int injected = takeInjectedSyncFailure(); injected != 0) {
+        fail("sync", injected);
+    }
     if (::FlushFileBuffers(static_cast<HANDLE>(handle_)) == 0) {
         fail("sync", lastError());
     }
@@ -240,6 +277,9 @@ void LockedFile::writeAt(std::uint64_t offset, std::string_view data) {
 }
 
 void LockedFile::sync() {
+    if (const int injected = takeInjectedSyncFailure(); injected != 0) {
+        fail("sync", injected);
+    }
     if (const int error = fullSync(fd_); error != 0) {
         fail("sync", error);
     }
