@@ -199,6 +199,43 @@ TEST(CliEndToEndTest, ComputedDefineThenEvalSucceeds) {
     EXPECT_NE(result.output.find("60.00 USD"), std::string::npos);
 }
 
+// A one-off formula can use computed accounts as well as account
+// balances, with the same cycle and unknown-name checks as 'computed eval'.
+TEST(CliEndToEndTest, FormulaEvalResolvesComputedAccounts) {
+    const RunResult result = runScript(
+        "account create-root --code 1000 --name Cash --type asset\n"
+        "account create-root --code 4000 --name Sales --type revenue\n"
+        "account create-root --code 5000 --name COGS --type expense\n"
+        "post --date 2026-01-01 --description sale --debit 1000:100.00 --credit 4000:100.00\n"
+        "post --date 2026-01-01 --description cogs --debit 5000:40.00 --credit 1000:40.00\n"
+        "computed define --name GrossProfit --formula \"#4000 - #5000\"\n"
+        "formula eval \"@GrossProfit * 2 + #1000\"\n");
+
+    EXPECT_EQ(result.exitCode, 0) << result.output;
+    EXPECT_NE(result.output.find("180.00 USD"), std::string::npos) << result.output;
+}
+
+TEST(CliEndToEndTest, FormulaEvalReportsAComputedAccountCycle) {
+    const RunResult result = runScript(
+        "account create-root --code 1000 --name Cash --type asset\n"
+        "computed define --name A --formula \"@B + #1000\"\n"
+        "computed define --name B --formula \"@A\"\n"
+        "formula eval \"@A\"\n");
+
+    EXPECT_EQ(result.exitCode, 2) << result.output;
+    EXPECT_NE(result.output.find("A -> B -> A"), std::string::npos) << result.output;
+}
+
+TEST(CliEndToEndTest, FormulaEvalReportsAnUnknownComputedAccount) {
+    const RunResult result = runScript(
+        "account create-root --code 1000 --name Cash --type asset\n"
+        "formula eval \"@Missing\"\n");
+
+    EXPECT_EQ(result.exitCode, 2) << result.output;
+    EXPECT_NE(result.output.find("Missing"), std::string::npos) << result.output;
+    EXPECT_EQ(result.output.find("ComputedAccountResolver"), std::string::npos) << result.output;
+}
+
 TEST(CliEndToEndTest, PeriodBoundaryTrialBalanceExcludesEntryOnBoundary) {
     const RunResult result = runScript(
         "account create-root --code 1000 --name Cash --type asset\n"

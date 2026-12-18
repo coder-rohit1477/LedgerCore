@@ -107,7 +107,7 @@ the CLI commands in [docs/cli.md](docs/cli.md).
   8 ms median latency.
   [How it was measured](docs/benchmarks.md).
 - **Tested hard.**
-  - 960 tests, also run under AddressSanitizer, UndefinedBehaviorSanitizer
+  - 963 tests, also run under AddressSanitizer, UndefinedBehaviorSanitizer
     and ThreadSanitizer.
   - 95% line coverage.
   - Crash tests that `kill -9` the real server under load.

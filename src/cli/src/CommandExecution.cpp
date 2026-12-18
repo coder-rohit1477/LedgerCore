@@ -15,6 +15,7 @@
 
 #include "ledgercore/closing/ClosingEngine.h"
 #include "ledgercore/journalquery/JournalQuery.h"
+#include "ledgercore/computed/ComputedAccountRegistry.h"
 #include "ledgercore/computed/LedgerAccountResolver.h"
 #include "ledgercore/domain/Account.h"
 #include "ledgercore/domain/AccountCode.h"
@@ -202,10 +203,29 @@ void executeIncomeStatement(const ParsedCommand& pc, LedgerSession& session, std
     printIncomeStatement(out, reporting::IncomeStatement::generate(buildIncomeStatementTrialBalance(pc, session)));
 }
 
+// Resolves `@name` in a one-off formula through the session's computed
+// accounts, so each one is evaluated with the registry's own cycle,
+// unknown-name and depth checks.
+class SessionComputedAccountResolver : public formula::ComputedAccountResolver {
+public:
+    SessionComputedAccountResolver(const computed::ComputedAccountRegistry& registry,
+                                   const formula::AccountResolver& accounts)
+        : registry_(registry), accounts_(accounts) {}
+
+    domain::Money resolve(const formula::ComputedAccountName& name) const override {
+        return registry_.evaluate(name, accounts_);
+    }
+
+private:
+    const computed::ComputedAccountRegistry& registry_;
+    const formula::AccountResolver& accounts_;
+};
+
 void executeFormulaEval(const ParsedCommand& pc, LedgerSession& session, std::ostream& out) {
     const formula::AstNodePtr ast = formula::parse(pc.expression);
     const computed::LedgerAccountResolver resolver(session.chart(), session.ledger());
-    const formula::FormulaValue result = formula::evaluate(*ast, resolver);
+    const SessionComputedAccountResolver computedResolver(session.computedAccounts(), resolver);
+    const formula::FormulaValue result = formula::evaluate(*ast, resolver, computedResolver);
     if (result.isMoney()) {
         out << result.asMoney().toString() << "\n";
     } else {
