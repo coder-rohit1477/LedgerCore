@@ -17,6 +17,8 @@
 #                cmake/Coverage.cmake): full CTest suite, run serially, then a
 #                gcovr report of src/ -- a summary on the run page, the HTML
 #                report as an artifact, and a floor below which the job fails.
+#   docker       Builds the Dockerfile, runs the image, calls the API from
+#                the host, and checks that `docker stop` exits cleanly.
 #   clang-tidy   Static analysis of src/ with the repository's .clang-tidy.
 #   fuzz         Clang 18 + libFuzzer (ASan + UBSan): replays the seed
 #                corpora, then fuzzes each target for a bounded time.
@@ -294,6 +296,38 @@ jobs:
           name: coverage-report
           path: build/coverage-report/
           if-no-files-found: ignore
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build -t ledgercore .
+
+      - name: Run it and call the API from the host
+        run: |
+          docker run -d --name ledgercore -p 8080:8080 ledgercore
+          for i in $(seq 1 50); do curl -sf localhost:8080/readyz && break; sleep 0.2; done
+          curl -sf -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
+               -d '{"code": "1000", "name": "Cash", "type": "asset"}'
+          curl -sf -X POST localhost:8080/v1/accounts -H 'Content-Type: application/json' \
+               -d '{"code": "4000", "name": "Sales", "type": "revenue"}'
+          body='{"date": "2026-03-02", "description": "Order 1001", "lines": [{"account": "1000", "debit": "12.50"}, {"account": "4000", "credit": "12.50"}]}'
+          first=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/v1/entries -H 'Content-Type: application/json' -H 'Idempotency-Key: order-1001' -d "$body")
+          retry=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/v1/entries -H 'Content-Type: application/json' -H 'Idempotency-Key: order-1001' -d "$body")
+          echo "first post: $first, retry: $retry"
+          test "$first" = 201 && test "$retry" = 200
+          curl -sf localhost:8080/v1/trial-balance | grep -q '"total_debits":"12.50"'
+
+      - name: Stop it gracefully
+        run: |
+          docker stop ledgercore
+          docker logs ledgercore 2>&1 | tail -n 3
+          test "$(docker inspect ledgercore --format '{{.State.ExitCode}}')" = 0
 
   clang-tidy:
     name: Static analysis (clang-tidy)
